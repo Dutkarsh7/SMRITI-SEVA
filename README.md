@@ -115,6 +115,12 @@ Because this is a pure static Vite + React app (`base: './'` in `vite.config.ts`
 
 ---
 
+## Future Roadmap
+
+- **Gemini API Integration (Planned):** In future versions, we plan to integrate the **Gemini API** (via a secure server-side backend / `registerOptionalAiAdapter` in `src/utils/smritiBrain.ts`, keeping the current zero-API-key local mode as default) for enhanced **text & speech recognition** understanding and warmer, more natural **humanoid conversational responses**.
+
+---
+
 ## Privacy & Hackathon Compliance
 - Zero API keys, tokens, or `.env` secrets are used or bundled in frontend code.
 - Pre-loaded profiles, addresses, and phone numbers (`+91 90000 00001`–`00003`) are 100% fictional demonstration placeholders.
