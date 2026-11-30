@@ -6,16 +6,19 @@ import { PersonAvatar } from './Illustrations';
 import { BrainResult, ParsedNewReminder, processUserMessage } from '../utils/smritiBrain';
 import {
   BrowserSpeechRecognition,
+  getOptionalSttEndpoint,
   getSpeechRecognitionCtor,
   isMediaRecorderSupported,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
+  isVoiceSecureContext,
   pickBestAudioMimeType,
   RecordedAudioResult,
   releaseMediaStream,
   speakText,
   stopSpeaking,
   transcribeWithOptionalBackend,
+  verifyMicrophonePermission,
   VoiceDiagnosticLog,
 } from '../utils/speech';
 import { tr } from '../i18n/translations';
@@ -90,7 +93,7 @@ export const BotStageHome: React.FC<Props> = ({
   const [finalRecognizedText, setFinalRecognizedText] = useState<string>('');
   const [interimText, setInterimText] = useState<string>('');
   const [recording, setRecording] = useState(false);
-  const [recordingMode, setRecordingMode] = useState<'none' | 'speech_recognition' | 'media_recorder'>('none');
+  const [recordingMode, setRecordingMode] = useState<'none' | 'speech_recognition' | 'media_recorder_stt' | 'audio_test'>('none');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [voiceNote, setVoiceNote] = useState<string>('');
   const [recordedAudio, setRecordedAudio] = useState<RecordedAudioResult | null>(null);
@@ -107,13 +110,15 @@ export const BotStageHome: React.FC<Props> = ({
   const utteranceCommitTimerRef = useRef<number | null>(null);
   const resumeListenTimerRef = useRef<number | null>(null);
   const recordingStartedAtRef = useRef<number>(0);
-  const activeModeRef = useRef<'none' | 'speech_recognition' | 'media_recorder'>('none');
+  const activeModeRef = useRef<'none' | 'speech_recognition' | 'media_recorder_stt' | 'audio_test'>('none');
   const voiceSessionIdRef = useRef<number>(0);
   const processedSessionRef = useRef<number>(-1);
   const erroredSessionRef = useRef<number>(-1);
   const finalTranscriptRef = useRef<string>('');
   const interimTranscriptRef = useRef<string>('');
   const handsFreeRef = useRef<boolean>(false);
+  const startingVoiceRef = useRef<boolean>(false);
+  const triedEnUsFallbackRef = useRef<boolean>(false);
   const isPausedRef = useRef<boolean>(state.proactive.paused);
   const mountedRef = useRef<boolean>(true);
   const consecutiveNoSpeechRef = useRef<number>(0);
@@ -125,6 +130,7 @@ export const BotStageHome: React.FC<Props> = ({
   const speechRecSupported = isSpeechRecognitionSupported();
   const mediaRecSupported = isMediaRecorderSupported();
   const speechSynthSupported = isSpeechSynthesisSupported();
+  const sttEndpointConfigured = Boolean(getOptionalSttEndpoint());
 
   const setHandsFree = (active: boolean) => {
     handsFreeRef.current = active;
@@ -163,6 +169,7 @@ export const BotStageHome: React.FC<Props> = ({
     if (incrementSession) {
       voiceSessionIdRef.current += 1;
     }
+    startingVoiceRef.current = false;
     stopElapsedTimer();
     clearHandsFreeTimers();
     activeModeRef.current = 'none';
@@ -211,6 +218,14 @@ export const BotStageHome: React.FC<Props> = ({
 
   useEffect(() => {
     isPausedRef.current = state.proactive.paused;
+    if (state.proactive.paused) {
+      setHandsFree(false);
+      cleanupRecordingResources(true);
+      stopSpeaking();
+      setBotState('idle');
+      setConvPhase('PAUSED');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.proactive.paused]);
 
   useEffect(() => {
@@ -277,7 +292,7 @@ export const BotStageHome: React.FC<Props> = ({
         resumeListenTimerRef.current = window.setTimeout(() => {
           resumeListenTimerRef.current = null;
           if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
-            startListeningSession(true);
+            void startListeningSession(true);
           }
         }, ECHO_GUARD_MS);
       } else {
@@ -590,7 +605,10 @@ export const BotStageHome: React.FC<Props> = ({
       return;
     }
 
-    if (activeModeRef.current === 'media_recorder' && mediaRecorderRef.current) {
+    if (
+      (activeModeRef.current === 'media_recorder_stt' || activeModeRef.current === 'audio_test') &&
+      mediaRecorderRef.current
+    ) {
       pushDiagnostic('MediaRecorder', 'Manual stop requested by user');
       if (mediaRecorderRef.current.state !== 'inactive') {
         try {
@@ -606,7 +624,17 @@ export const BotStageHome: React.FC<Props> = ({
     cleanupRecordingResources(true);
   };
 
-  const startMediaRecorderFallback = async (sessionId: number, triggerReason: string) => {
+  /**
+   * Captures microphone audio via MediaRecorder ONLY when:
+   * - `purpose === 'stt_backend'` (an explicit VITE_STT_ENDPOINT transcription server is configured), OR
+   * - `purpose === 'audio_test'` (the user explicitly clicked "Test Mic Audio Only", clearly labeled as NOT transcribing speech).
+   * Never sets botState='listening' or convPhase='LISTENING' when no local SpeechRecognition is running.
+   */
+  const startMediaRecorderCapture = async (
+    sessionId: number,
+    purpose: 'stt_backend' | 'audio_test',
+    triggerReason: string
+  ) => {
     if (sessionId !== voiceSessionIdRef.current) return;
 
     if (!isMediaRecorderSupported()) {
@@ -615,22 +643,21 @@ export const BotStageHome: React.FC<Props> = ({
       setBotState('error');
       setConvPhase('ERROR');
       setTypeOpen(true);
-      pushDiagnostic('MediaRecorder', `Fallback unavailable (getUserMedia/MediaRecorder unsupported) after ${triggerReason}`);
+      pushDiagnostic('MediaRecorder', `Unavailable (getUserMedia/MediaRecorder unsupported; reason=${triggerReason})`);
       setVoiceNote(
         T(
-          `Browser speech recognition failed (${triggerReason}) and microphone recording is unsupported here. Please type your message below.`,
-          `ब्राउज़र की आवाज़ पहचान (${triggerReason}) और माइक्रोफ़ोन रिकॉर्डिंग उपलब्ध नहीं हैं। कृपया नीचे लिखकर बात करें।`,
-          `Speech recognition (${triggerReason}) aur MediaRecorder dono available nahi hain. Neeche type karein.`
+          'Microphone audio recording is unavailable in this browser. Please check browser permissions or type your message below.',
+          'इस ब्राउज़र में माइक्रोफ़ोन ऑडियो रिकॉर्डिंग उपलब्ध नहीं है। कृपया नीचे लिखकर बात करें।',
+          'Is browser mein microphone audio recording available nahi hai. Neeche type karein.'
         )
       );
       return;
     }
 
     try {
-      pushDiagnostic('MediaRecorder', `Switching to microphone fallback (reason: ${triggerReason})`);
+      pushDiagnostic('MediaRecorder', `Starting audio capture (purpose=${purpose}, reason=${triggerReason})`);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 
-      // If user clicked Stop or started a newer session while permission prompt was open, release immediately
       if (sessionId !== voiceSessionIdRef.current) {
         releaseMediaStream(stream);
         return;
@@ -641,7 +668,8 @@ export const BotStageHome: React.FC<Props> = ({
       const mimeType = pickBestAudioMimeType();
       const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
-      activeModeRef.current = 'media_recorder';
+      const nextMode = purpose === 'stt_backend' ? 'media_recorder_stt' : 'audio_test';
+      activeModeRef.current = nextMode;
 
       recorder.ondataavailable = (ev) => {
         if (sessionId !== voiceSessionIdRef.current) return;
@@ -681,7 +709,6 @@ export const BotStageHome: React.FC<Props> = ({
         const chunks = [...mediaChunksRef.current];
         const finalMime = recorder.mimeType || mimeType || 'audio/webm';
 
-        // Release mic stream tracks right away
         releaseMediaStream(stream);
         mediaStreamRef.current = null;
         mediaRecorderRef.current = null;
@@ -696,9 +723,9 @@ export const BotStageHome: React.FC<Props> = ({
           setConvPhase('ERROR');
           setVoiceNote(
             T(
-              'No audio data was captured from the microphone. Please try again or type below.',
-              'माइक्रोफ़ोन से कोई ऑडियो रिकॉर्ड नहीं हुआ। कृपया फिर से प्रयास करें या नीचे लिखें।',
-              'Microphone se audio record nahi hua. Phir try karein ya neeche type karein.'
+              'No audio data was captured from the microphone. Please check your mic or type below.',
+              'माइक्रोफ़ोन से कोई ऑडियो रिकॉर्ड नहीं हुआ। कृपया अपना माइक जाँचें या नीचे लिखें।',
+              'Microphone se audio record nahi hua. Mic check karein ya neeche type karein.'
             )
           );
           return;
@@ -710,6 +737,20 @@ export const BotStageHome: React.FC<Props> = ({
         setRecordedAudio({ blob, url, mimeType: finalMime, durationSeconds });
         pushDiagnostic('MediaRecorder', `Captured ${durationSeconds}s (${kb} KB, ${finalMime}); mic stream released`);
 
+        if (purpose === 'audio_test') {
+          setBotState('idle');
+          setConvPhase('IDLE');
+          setVoiceNote(
+            T(
+              `Microphone audio test succeeded (${durationSeconds}s, ${kb} KB recorded below). Note: this test records audio only and does not convert speech to text — use Retry Voice (Chrome/Edge online) or Type below to chat with Smriti.`,
+              `माइक्रोफ़ोन ऑडियो जाँच सफल रही (${durationSeconds}s, ${kb} KB रिकॉर्ड हुआ)। ध्यान दें: यह केवल ऑडियो रिकॉर्डिंग है, इससे बोलकर कमांड नहीं चलती — बात करने के लिए Retry Voice या नीचे टाइप उपयोग करें।`,
+              `Mic audio test ok (${durationSeconds}s, ${kb} KB). Note: yeh sirf audio recording hai, speech-to-text nahi karta — baat karne ke liye Retry Voice ya Type use karein.`
+            )
+          );
+          return;
+        }
+
+        // Only reaches here when VITE_STT_ENDPOINT is explicitly configured
         setBotState('thinking');
         setConvPhase('PROCESSING');
         const sttResult = await transcribeWithOptionalBackend(blob, lang);
@@ -723,43 +764,42 @@ export const BotStageHome: React.FC<Props> = ({
           return;
         }
 
-        // Honest, non-fake feedback when no STT backend is configured or reachable
-        pushDiagnostic('STTBackend', `Fallback transcription skipped (${sttResult.reason || 'unavailable'})`);
+        pushDiagnostic('STTBackend', `STT backend failed (${sttResult.reason || 'unavailable'})`);
         setTypeOpen(true);
-        if (sttResult.reason === 'not_configured') {
-          setBotState('idle');
-          setConvPhase('CLARIFYING');
-          setVoiceNote(
-            T(
-              `Browser speech recognition is unavailable (${triggerReason}). Your microphone audio was recorded (${durationSeconds}s, ${kb} KB), confirming your mic works! No external speech-to-text backend is configured in zero-API-key mode — listen back below or type your message.`,
-              `ब्राउज़र की आवाज़ पहचान उपलब्ध नहीं है (${triggerReason})। आपका माइक सही काम कर रहा है (${durationSeconds}s, ${kb} KB ऑडियो रिकॉर्ड हुआ)। बिना API कुंजी वाले मोड में कोई बाहरी STT सर्वर जुड़ा नहीं है — कृपया नीचे सुनें या लिखकर बात करें।`,
-              `Browser speech service unavailable (${triggerReason}) hai. Aapki aawaz record ho gayi (${durationSeconds}s, ${kb} KB), yaani mic bilkul theek hai! Zero-API-key mode mein STT backend configured nahi hai — neeche playback dekhein ya type karein.`
-            )
-          );
-        } else {
-          setBotState('error');
-          setConvPhase('ERROR');
-          setVoiceNote(
-            T(
-              `Audio recorded (${durationSeconds}s, ${kb} KB), but the speech-to-text service returned "${sttResult.reason}". Play back your recording below or type your message.`,
-              `ऑडियो रिकॉर्ड हुआ (${durationSeconds}s, ${kb} KB), लेकिन STT सेवा से त्रुटि (${sttResult.reason}) मिली। कृपया नीचे टाइप करें।`,
-              `Audio record hua (${durationSeconds}s), par STT backend error (${sttResult.reason}) aaya. Neeche type karein.`
-            )
-          );
-        }
+        setBotState('error');
+        setConvPhase('ERROR');
+        setVoiceNote(
+          T(
+            `Audio recorded (${durationSeconds}s, ${kb} KB), but speech-to-text transcription failed (${sttResult.reason || 'unavailable'}). Play back your recording below or type your message.`,
+            `ऑडियो रिकॉर्ड हुआ (${durationSeconds}s, ${kb} KB), लेकिन स्पीच-टू-टेक्स्ट सेवा से त्रुटि (${sttResult.reason || 'unavailable'}) मिली। कृपया नीचे टाइप करें।`,
+            `Audio record hua (${durationSeconds}s), par STT transcription fail ho gaya (${sttResult.reason || 'unavailable'}). Neeche type karein.`
+          )
+        );
       };
 
       setRecording(true);
-      setRecordingMode('media_recorder');
-      setBotState('listening');
-      setConvPhase('LISTENING');
-      setVoiceNote(
-        T(
-          `Browser speech service unavailable (${triggerReason}) — recording directly from your microphone. Tap "Stop recording" when finished.`,
-          `ब्राउज़र की आवाज़ सेवा उपलब्ध नहीं (${triggerReason}) — अब सीधे आपके माइक्रोफ़ोन से रिकॉर्ड हो रहा है। बोलकर "रोकें" दबाएँ।`,
-          `Browser speech service unavailable (${triggerReason}) — ab seedhe mic se record ho raha hai. Bolkar "Recording rokein" dabayein.`
-        )
-      );
+      setRecordingMode(nextMode);
+      if (purpose === 'audio_test') {
+        setBotState('idle');
+        setConvPhase('IDLE');
+        setVoiceNote(
+          T(
+            'Audio recording test only (does not transcribe speech or listen for commands). Tap "Stop Audio Test" when done.',
+            'केवल ऑडियो रिकॉर्डिंग जाँच चालू है (यह बोलकर कमांड नहीं समझती)। पूरा होने पर "Stop Audio Test" दबाएँ।',
+            'Audio recording test active hai (speech-to-text nahi hai). Poora hone par "Stop Audio Test" dabayein.'
+          )
+        );
+      } else {
+        setBotState('thinking');
+        setConvPhase('PROCESSING');
+        setVoiceNote(
+          T(
+            'Recording audio to send to your configured speech-to-text server — tap "Stop & Transcribe" when finished.',
+            'आपके STT सर्वर के लिए ऑडियो रिकॉर्ड हो रहा है — बोलकर "Stop & Transcribe" दबाएँ।',
+            'Configured STT server ke liye audio record ho raha hai — bolkar "Stop & Transcribe" dabayein.'
+          )
+        );
+      }
 
       startMaxDurationTimer(sessionId, () => {
         pushDiagnostic('MediaRecorder', `Reached ${MAX_RECORDING_SECONDS}s max duration; stopping`);
@@ -810,36 +850,116 @@ export const BotStageHome: React.FC<Props> = ({
 
   const finalMimeLabel = (mime: string) => mime || 'browser-default';
 
-  const startListeningSession = (isAutoContinue = false) => {
-    if (!mountedRef.current || isPausedRef.current) return;
-
-    if (!isAutoContinue) {
-      stopSpeaking();
-    }
-
-    // Clear previous session state cleanly before starting a fresh listening turn
-    cleanupRecordingResources(true);
-    setRecordedAudio(null);
-    if (!isAutoContinue) {
-      setVoiceNote('');
-    }
-    const sessionId = voiceSessionIdRef.current;
-
-    const SpeechRec = getSpeechRecognitionCtor();
-    if (!SpeechRec) {
-      setHandsFree(false);
-      pushDiagnostic('SpeechRecognition', 'API not supported in this browser; switching to MediaRecorder');
-      void startMediaRecorderFallback(sessionId, 'unsupported');
-      return;
-    }
+  const startListeningSession = async (isAutoContinue = false, overrideLangCode?: string) => {
+    if (!mountedRef.current || isPausedRef.current || startingVoiceRef.current) return;
+    startingVoiceRef.current = true;
 
     try {
+      if (!isAutoContinue) {
+        stopSpeaking();
+        triedEnUsFallbackRef.current = false;
+      }
+
+      // Clear any previous recognition/media session before creating a fresh one
+      cleanupRecordingResources(true);
+      startingVoiceRef.current = true; // restore lock cleared by cleanupRecordingResources
+      setRecordedAudio(null);
+      if (!isAutoContinue) {
+        setVoiceNote('');
+      }
+      const sessionId = voiceSessionIdRef.current;
+
+      if (!isVoiceSecureContext()) {
+        setHandsFree(false);
+        erroredSessionRef.current = sessionId;
+        startingVoiceRef.current = false;
+        setBotState('error');
+        setConvPhase('ERROR');
+        setTypeOpen(true);
+        pushDiagnostic('SpeechRecognition', 'Blocked: insecure HTTP origin (requires HTTPS or http://localhost)');
+        setVoiceNote(
+          T(
+            'Speech-to-text is unavailable because this page is not running on HTTPS or http://localhost. Open http://localhost or HTTPS, or type your message below.',
+            'स्पीच-टू-टेक्स्ट केवल HTTPS या http://localhost पर काम करता है। कृपया http://localhost खोलें या नीचे लिखें।',
+            'Speech-to-text ke liye HTTPS ya http://localhost zaroori hai. Type karke baat karein.'
+          )
+        );
+        return;
+      }
+
+      const SpeechRec = getSpeechRecognitionCtor();
+      if (!SpeechRec) {
+        startingVoiceRef.current = false;
+        if (sttEndpointConfigured) {
+          setHandsFree(false);
+          pushDiagnostic('SpeechRecognition', 'Unsupported; using configured STT backend via MediaRecorder');
+          void startMediaRecorderCapture(sessionId, 'stt_backend', 'unsupported');
+          return;
+        }
+        setHandsFree(false);
+        erroredSessionRef.current = sessionId;
+        setBotState('error');
+        setConvPhase('ERROR');
+        setTypeOpen(true);
+        pushDiagnostic('SpeechRecognition', 'Web Speech API SpeechRecognition unsupported in this browser');
+        setVoiceNote(
+          T(
+            'Speech-to-text is unavailable in this browser (Web Speech Recognition is not supported here). Use Google Chrome or Microsoft Edge over HTTPS/localhost, or type your message below.',
+            'इस ब्राउज़र में स्पीच-टू-टेक्स्ट उपलब्ध नहीं है। कृपया Google Chrome या Microsoft Edge का उपयोग करें, या नीचे लिखकर बात करें।',
+            'Is browser mein SpeechRecognition supported nahi hai. Google Chrome ya Edge use karein, ya neeche type karein.'
+          )
+        );
+        return;
+      }
+
+      if (!isAutoContinue) {
+        const perm = await verifyMicrophonePermission();
+        if (sessionId !== voiceSessionIdRef.current || !mountedRef.current || isPausedRef.current) {
+          startingVoiceRef.current = false;
+          return;
+        }
+        if (!perm.ok) {
+          setHandsFree(false);
+          erroredSessionRef.current = sessionId;
+          startingVoiceRef.current = false;
+          setBotState('error');
+          setConvPhase('ERROR');
+          setTypeOpen(true);
+          pushDiagnostic('SpeechRecognition', `Microphone check failed: ${perm.reason}`);
+          setVoiceNote(
+            perm.reason === 'denied'
+              ? T(
+                  'Microphone permission was denied. Allow microphone access in your browser address bar, click Retry Voice, or type below.',
+                  'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें, Retry Voice दबाएँ, या नीचे लिखें।',
+                  'Microphone permission denied hai. Browser address bar mein mic allow karein ya neeche type karein.'
+                )
+              : perm.reason === 'not_found'
+                ? T(
+                    'No microphone device was detected. Connect a microphone, click Retry Voice, or type below.',
+                    'कोई माइक्रोफ़ोन नहीं मिला। माइक जोड़ें, Retry Voice दबाएँ, या नीचे लिखें।',
+                    'Koi microphone device nahi mila. Mic lagayein ya neeche type karein.'
+                  )
+                : T(
+                    'Could not access the microphone because another app may be using it. Free the mic and click Retry Voice, or type below.',
+                    'माइक्रोफ़ोन अभी उपलब्ध नहीं है। कृपया दूसरे ऐप से हटाकर Retry Voice दबाएँ या नीचे लिखें।',
+                    'Microphone busy ya unavailable hai. Retry Voice dabayein ya neeche type karein.'
+                  )
+          );
+          return;
+        }
+      }
+
+      if (sessionId !== voiceSessionIdRef.current || !mountedRef.current || isPausedRef.current) {
+        startingVoiceRef.current = false;
+        return;
+      }
+
       const rec = new SpeechRec();
       recognitionRef.current = rec;
       activeModeRef.current = 'speech_recognition';
       finalTranscriptRef.current = '';
       interimTranscriptRef.current = '';
-      const targetLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+      const targetLang = overrideLangCode || (lang === 'hi' ? 'hi-IN' : 'en-IN');
       rec.lang = targetLang;
       rec.continuous = true;
       rec.interimResults = true;
@@ -851,12 +971,13 @@ export const BotStageHome: React.FC<Props> = ({
         if (!captured) return;
         processedSessionRef.current = sessionId;
         consecutiveNoSpeechRef.current = 0;
-        pushDiagnostic('SpeechRecognition', `Utterance settled hands-free: "${captured}"`);
+        pushDiagnostic('SpeechRecognition', `Utterance settled: "${captured}"`);
         cleanupRecordingResources(false);
         void handleVoiceQuery(captured);
       };
 
       rec.onstart = () => {
+        startingVoiceRef.current = false;
         if (sessionId !== voiceSessionIdRef.current || activeModeRef.current !== 'speech_recognition') return;
         setRecording(true);
         setRecordingMode('speech_recognition');
@@ -911,7 +1032,6 @@ export const BotStageHome: React.FC<Props> = ({
         if (nextFinal.trim()) {
           consecutiveNoSpeechRef.current = 0;
           pushDiagnostic('SpeechRecognition', `Final segment captured (${nextFinal.length} chars)`);
-          // Automatically process sentence once the elder finishes speaking (without repeating mic click)
           if (!nextInterim.trim() && handsFreeRef.current) {
             utteranceCommitTimerRef.current = window.setTimeout(() => {
               utteranceCommitTimerRef.current = null;
@@ -922,6 +1042,7 @@ export const BotStageHome: React.FC<Props> = ({
       };
 
       rec.onerror = (event) => {
+        startingVoiceRef.current = false;
         if (sessionId !== voiceSessionIdRef.current || activeModeRef.current !== 'speech_recognition') return;
         pushDiagnostic('SpeechRecognition', `Error event: ${event.error}`);
 
@@ -938,27 +1059,79 @@ export const BotStageHome: React.FC<Props> = ({
           return;
         }
 
-        // Priority 2: On network or unavailable speech service, switch cleanly to real MediaRecorder fallback
+        // Retry once with standard en-US if browser rejects en-IN language pack
+        if (
+          event.error === 'language-not-supported' &&
+          !overrideLangCode &&
+          lang !== 'hi' &&
+          !triedEnUsFallbackRef.current
+        ) {
+          triedEnUsFallbackRef.current = true;
+          erroredSessionRef.current = sessionId;
+          cleanupRecordingResources(false);
+          pushDiagnostic('SpeechRecognition', 'en-IN unsupported; retrying once with en-US');
+          void startListeningSession(isAutoContinue, 'en-US');
+          return;
+        }
+
+        // On network or service errors: ONLY use MediaRecorder when a real STT backend exists.
+        // Otherwise fail honestly and DO NOT pretend MediaRecorder is listening/transcribing.
         if (
           event.error === 'network' ||
           event.error === 'service-not-allowed' ||
           event.error === 'language-not-supported'
         ) {
-          setHandsFree(false);
-          stopElapsedTimer();
-          clearHandsFreeTimers();
-          rec.onstart = null;
-          rec.onresult = null;
-          rec.onerror = null;
-          rec.onend = null;
-          recognitionRef.current = null;
-          activeModeRef.current = 'none';
-          try {
-            rec.abort();
-          } catch {
-            // ignore
+          if (sttEndpointConfigured) {
+            setHandsFree(false);
+            stopElapsedTimer();
+            clearHandsFreeTimers();
+            rec.onstart = null;
+            rec.onresult = null;
+            rec.onerror = null;
+            rec.onend = null;
+            recognitionRef.current = null;
+            activeModeRef.current = 'none';
+            try {
+              rec.abort();
+            } catch {
+              // ignore
+            }
+            void startMediaRecorderCapture(sessionId, 'stt_backend', event.error);
+            return;
           }
-          void startMediaRecorderFallback(sessionId, event.error);
+
+          setHandsFree(false);
+          erroredSessionRef.current = sessionId;
+          cleanupRecordingResources(false);
+          setBotState('error');
+          setConvPhase('ERROR');
+          setTypeOpen(true);
+
+          if (event.error === 'network') {
+            setVoiceNote(
+              T(
+                'Speech-to-text is unavailable (browser speech service network error). Chrome/Edge built-in SpeechRecognition needs an active connection to browser speech servers and may fail offline, in Brave, or behind a firewall/VPN. Tap Retry Voice in Chrome/Edge online or type below.',
+                'ब्राउज़र की स्पीच-टू-टेक्स्ट सेवा नेटवर्क से जुड़ नहीं पा रही है (network error)। Chrome/Edge की अंतर्निर्मित आवाज़ पहचान को इंटरनेट सेवा चाहिए होती है। कृपया इंटरनेट/Chrome जाँचकर Retry Voice दबाएँ या नीचे लिखें।',
+                'Speech-to-text unavailable hai (browser speech service network error). Chrome/Edge mein active internet chahiye hota hai — Retry Voice dabayein ya neeche type karein.'
+              )
+            );
+          } else if (event.error === 'service-not-allowed') {
+            setVoiceNote(
+              T(
+                'Browser speech-to-text service was blocked (service-not-allowed). Enable speech recognition permissions in Chrome/Edge or type your message below.',
+                'ब्राउज़र की स्पीच-टू-टेक्स्ट सेवा अवरुद्ध है (service-not-allowed)। कृपया ब्राउज़र सेटिंग्स जाँचें या नीचे लिखें।',
+                'Browser speech service blocked hai (service-not-allowed). Settings check karein ya neeche type karein.'
+              )
+            );
+          } else {
+            setVoiceNote(
+              T(
+                `Speech recognition language (${targetLang}) is unavailable in this browser. Switch language, tap Retry Voice, or type below.`,
+                `इस ब्राउज़र में भाषा (${targetLang}) की आवाज़ पहचान उपलब्ध नहीं है। कृपया Retry Voice दबाएँ या नीचे लिखें।`,
+                `Voice language (${targetLang}) supported nahi hai. Retry Voice dabayein ya neeche type karein.`
+              )
+            );
+          }
           return;
         }
 
@@ -972,7 +1145,7 @@ export const BotStageHome: React.FC<Props> = ({
             resumeListenTimerRef.current = window.setTimeout(() => {
               resumeListenTimerRef.current = null;
               if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
-                startListeningSession(true);
+                void startListeningSession(true);
               }
             }, 350);
             return;
@@ -982,9 +1155,9 @@ export const BotStageHome: React.FC<Props> = ({
           setConvPhase('IDLE');
           setVoiceNote(
             T(
-              'Are you still there? Tap Start Conversation whenever you want to talk again.',
-              'क्या आप वहीं हैं? जब भी फिर बात करने का मन करे "बातचीत शुरू करें" दबाएँ।',
-              'Kya aap wahin hain? Jab bhi baat karni ho "Start Conversation" dabayein.'
+              'Are you still there? I did not hear speech. Tap Start Conversation whenever you want to talk again.',
+              'क्या आप वहीं हैं? आवाज़ सुनाई नहीं दी। जब भी बात करनी हो "बातचीत शुरू करें" दबाएँ।',
+              'Kya aap wahin hain? Aawaz nahi aayi. Jab bhi baat karni ho "Start Conversation" dabayein.'
             )
           );
           return;
@@ -1000,8 +1173,8 @@ export const BotStageHome: React.FC<Props> = ({
           setTypeOpen(true);
           setVoiceNote(
             T(
-              'Microphone permission was denied. Allow microphone access in your browser settings or type below.',
-              'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें या नीचे लिखकर पूछें।',
+              'Microphone permission was denied. Allow microphone access in your browser address bar, click Retry Voice, or type below.',
+              'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें, Retry Voice दबाएँ, या नीचे लिखें।',
               'Microphone permission denied hai. Browser settings mein mic allow karein ya neeche type karein.'
             )
           );
@@ -1009,32 +1182,33 @@ export const BotStageHome: React.FC<Props> = ({
           setTypeOpen(true);
           setVoiceNote(
             T(
-              'No working microphone was detected. Check your microphone connection or type your message below.',
-              'कोई सक्रिय माइक्रोफ़ोन नहीं मिला। कृपया माइक जांचें या नीचे लिखकर बात करें।',
+              'No working microphone was detected. Check your microphone connection, click Retry Voice, or type below.',
+              'कोई सक्रिय माइक्रोफ़ोन नहीं मिला। कृपया माइक जांचें, Retry Voice दबाएँ, या नीचे लिखें।',
               'Microphone detect nahi hua. Mic check karein ya neeche type karein.'
             )
           );
         } else if (event.error === 'no-speech') {
           setVoiceNote(
             T(
-              'No speech was heard. Tap Start Conversation again and speak clearly, or type below.',
-              'कोई आवाज़ सुनाई नहीं दी। कृपया फिर से बोलें या नीचे लिखें।',
-              'Koi aawaz sunai nahi di. Phir se bolein ya neeche type karein.'
+              'No speech was heard. Tap Retry Voice and speak clearly, or type below.',
+              'कोई आवाज़ सुनाई नहीं दी। कृपया Retry Voice दबाएँ या नीचे लिखें।',
+              'Koi aawaz sunai nahi di. Retry Voice dabayein ya neeche type karein.'
             )
           );
         } else {
           setTypeOpen(true);
           setVoiceNote(
             T(
-              `Speech recognition unavailable (${event.error}). Please type your message below.`,
-              `आवाज़ पहचान में समस्या (${event.error})। कृपया नीचे लिखकर बात करें।`,
-              `Voice recognition error (${event.error}). Neeche type karke baat karein.`
+              `Speech-to-text unavailable (${event.error}). Tap Retry Voice or type your message below.`,
+              `स्पीच-टू-टेक्स्ट उपलब्ध नहीं (${event.error})। कृपया Retry Voice दबाएँ या नीचे लिखें।`,
+              `Speech-to-text error (${event.error}). Retry Voice dabayein ya neeche type karein.`
             )
           );
         }
       };
 
       rec.onend = () => {
+        startingVoiceRef.current = false;
         if (sessionId !== voiceSessionIdRef.current || activeModeRef.current !== 'speech_recognition') return;
         stopElapsedTimer();
         clearHandsFreeTimers();
@@ -1069,7 +1243,7 @@ export const BotStageHome: React.FC<Props> = ({
             resumeListenTimerRef.current = window.setTimeout(() => {
               resumeListenTimerRef.current = null;
               if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
-                startListeningSession(true);
+                void startListeningSession(true);
               }
             }, 350);
             return;
@@ -1092,28 +1266,61 @@ export const BotStageHome: React.FC<Props> = ({
         setConvPhase('ERROR');
         setVoiceNote(
           T(
-            'No speech was recognized. Please tap Start Conversation, speak clearly, or type below.',
-            'कोई स्पष्ट वाक्य सुनाई नहीं दिया। कृपया फिर से बोलें या नीचे लिखकर पूछें।',
-            'Koi clear speech recognize nahi hui. Phir se bolein ya neeche type karein.'
+            'No speech was recognized. Tap Retry Voice and speak clearly, or type below.',
+            'कोई स्पष्ट वाक्य सुनाई नहीं दिया। कृपया Retry Voice दबाएँ या नीचे लिखें।',
+            'Koi clear speech recognize nahi hui. Retry Voice dabayein ya neeche type karein.'
           )
         );
       };
 
       rec.start();
     } catch {
+      startingVoiceRef.current = false;
       setHandsFree(false);
-      pushDiagnostic('SpeechRecognition', 'start() threw synchronously; switching to MediaRecorder');
-      void startMediaRecorderFallback(sessionId, 'start_failed');
+      erroredSessionRef.current = voiceSessionIdRef.current;
+      cleanupRecordingResources(false);
+      setBotState('error');
+      setConvPhase('ERROR');
+      setTypeOpen(true);
+      pushDiagnostic('SpeechRecognition', 'start() threw synchronously; speech recognition could not start');
+      setVoiceNote(
+        T(
+          'Speech recognition could not start in this browser. Tap Retry Voice in Chrome/Edge on localhost/HTTPS, or type your message below.',
+          'इस ब्राउज़र में आवाज़ पहचान शुरू नहीं हो सकी। कृपया Retry Voice दबाएँ या नीचे लिखकर बात करें।',
+          'Speech recognition start nahi ho saki. Retry Voice dabayein ya neeche type karein.'
+        )
+      );
     }
   };
 
+  const handleRetryVoice = () => {
+    if (state.proactive.paused) {
+      onTogglePause();
+    }
+    consecutiveNoSpeechRef.current = 0;
+    triedEnUsFallbackRef.current = false;
+    setVoiceNote('');
+    setBotState('idle');
+    setConvPhase('IDLE');
+    setHandsFree(true);
+    void startListeningSession(false);
+  };
+
+  const handleAudioOnlyMicTest = () => {
+    setHandsFree(false);
+    stopSpeaking();
+    cleanupRecordingResources(true);
+    setRecordedAudio(null);
+    void startMediaRecorderCapture(voiceSessionIdRef.current, 'audio_test', 'manual_diagnostic_test');
+  };
+
   const handleMicToggle = () => {
-    // If hands-free conversation or recording is active, tapping the main toggle cleanly ends conversation
+    // If hands-free conversation or recording is active, tapping the main toggle cleanly ends conversation/recording
     if (handsFreeRef.current || recording) {
       const capturedWhileListening = finalTranscriptRef.current.trim();
       setHandsFree(false);
       stopSpeaking();
-      if (activeModeRef.current === 'media_recorder') {
+      if (activeModeRef.current === 'media_recorder_stt' || activeModeRef.current === 'audio_test') {
         stopActiveRecordingManually();
         return;
       }
@@ -1141,7 +1348,7 @@ export const BotStageHome: React.FC<Props> = ({
     }
     consecutiveNoSpeechRef.current = 0;
     setHandsFree(true);
-    startListeningSession(false);
+    void startListeningSession(false);
   };
 
   const contactForRole = (roleKey: 'daughter' | 'son' | 'other') =>
@@ -1162,8 +1369,14 @@ export const BotStageHome: React.FC<Props> = ({
 
   const moodLabel = () => {
     if (!state.saathiDevice.connected && state.role === 'companion') return T('Not connected', 'कनेक्शन नहीं', 'Connection nahi');
+    if (recordingMode === 'audio_test') {
+      return T('Audio Recording Only (No Speech-to-Text)', 'केवल ऑडियो जाँच (आवाज़ पहचान नहीं)', 'Audio Recording Only (No STT)');
+    }
+    if (recordingMode === 'media_recorder_stt') {
+      return T('Recording Audio for STT Server…', 'STT सर्वर के लिए ऑडियो रिकॉर्ड हो रहा है…', 'Recording Audio for STT Server…');
+    }
     if (state.proactive.paused || effectiveConv === 'PAUSED') return T('Conversation paused', 'बातचीत रुकी है', 'Conversation paused');
-    if (effectiveConv === 'ERROR') return T('Microphone unavailable', 'माइक्रोफ़ोन उपलब्ध नहीं', 'Microphone unavailable');
+    if (effectiveConv === 'ERROR') return T('Speech-to-text unavailable', 'स्पीच-टू-टेक्स्ट उपलब्ध नहीं', 'Speech-to-text unavailable');
     if (effectiveConv === 'LISTENING') {
       return resumedTurnNotice
         ? T('Listening again…', 'फिर से सुन रही हूँ…', 'Phir se sun rahi hoon…')
@@ -1257,35 +1470,43 @@ export const BotStageHome: React.FC<Props> = ({
               : 'bg-[var(--main)] border-[var(--main)] text-[var(--onmain)]'
           }`}
         >
-          {!speechRecSupported && !mediaRecSupported && !recording ? <MicOff className="w-5 h-5" /> : null}
+          {!speechRecSupported && !sttEndpointConfigured && !recording ? <MicOff className="w-5 h-5" /> : null}
           <span>
-            {recordingMode === 'media_recorder'
-              ? `■ ${T('Stop Recording', 'रिकॉर्डिंग रोकें', 'Recording rokein')} (${elapsedSeconds}s / ${MAX_RECORDING_SECONDS}s)`
-              : handsFreeActive || recording
-                ? `■ ${T('End Conversation', 'बातचीत बंद करें', 'Baat Band Karein')}${recording ? ` (${elapsedSeconds}s)` : ''}`
-                : `🎤 ${T('Start Conversation', 'बातचीत शुरू करें', 'Start Conversation')}`}
+            {recordingMode === 'audio_test'
+              ? `■ ${T('Stop Audio Test', 'ऑडियो जाँच रोकें', 'Stop Audio Test')} (${elapsedSeconds}s / ${MAX_RECORDING_SECONDS}s)`
+              : recordingMode === 'media_recorder_stt'
+                ? `■ ${T('Stop & Transcribe', 'रिकॉर्डिंग रोकें और भेजें', 'Stop & Transcribe')} (${elapsedSeconds}s / ${MAX_RECORDING_SECONDS}s)`
+                : handsFreeActive || recording
+                  ? `■ ${T('End Conversation', 'बातचीत बंद करें', 'Baat Band Karein')}${recording ? ` (${elapsedSeconds}s)` : ''}`
+                  : `🎤 ${T('Start Conversation', 'बातचीत शुरू करें', 'Start Conversation')}`}
           </span>
         </button>
 
         {(handsFreeActive || recording) && (
           <p className="text-xs font-bold opacity-80" aria-live="polite">
-            {recordingMode === 'media_recorder'
+            {recordingMode === 'audio_test'
               ? T(
-                  'Recording via microphone fallback (MediaRecorder active) — tap Stop Recording when finished',
-                  'माइक्रोफ़ोन रिकॉर्डर सक्रिय है — बोलना पूरा होने पर "रिकॉर्डिंग रोकें" दबाएँ',
-                  'Mic fallback recorder active — bolkar "Recording rokein" dabayein'
+                  'Audio recording only — verifying microphone hardware (does not transcribe speech)',
+                  'केवल ऑडियो रिकॉर्डिंग जाँच — बोलकर कमांड नहीं चलती',
+                  'Audio recording only — speech-to-text nahi karta'
                 )
-              : effectiveConv === 'SPEAKING'
+              : recordingMode === 'media_recorder_stt'
                 ? T(
-                    'Smriti is speaking aloud — I will start listening automatically when finished',
-                    'स्मृति बोल रही है — बात पूरी होते ही मैं फिर अपने-आप सुनूँगी',
-                    'Smriti bol rahi hai — jawab ke baad apne-aap phir sunegi'
+                    'Recording audio to upload to configured STT server — tap Stop & Transcribe when finished',
+                    'STT सर्वर के लिए ऑडियो रिकॉर्ड हो रहा है — बोलकर Stop & Transcribe दबाएँ',
+                    'STT server ke liye audio record ho raha hai'
                   )
-                : T(
-                    'Two-way hands-free conversation active — speak naturally, or say "Goodbye" / "Stop listening" to end',
-                    'लगातार बातचीत चालू है — आराम से बोलें, या बंद करने के लिए "बंद करो" / "अलविदा" कहें',
-                    'Hands-free conversation ON hai — aaram se bolein, ya "Goodbye" / "Stop listening" bolein'
-                  )}
+                : effectiveConv === 'SPEAKING'
+                  ? T(
+                      'Smriti is speaking aloud — I will start listening automatically when finished',
+                      'स्मृति बोल रही है — बात पूरी होते ही मैं फिर अपने-आप सुनूँगी',
+                      'Smriti bol rahi hai — jawab ke baad apne-aap phir sunegi'
+                    )
+                  : T(
+                      'Two-way hands-free conversation active — speak naturally, or say "Goodbye" / "Stop listening" to end',
+                      'लगातार बातचीत चालू है — आराम से बोलें, या बंद करने के लिए "बंद करो" / "अलविदा" कहें',
+                      'Hands-free conversation ON hai — aaram se bolein, ya "Goodbye" / "Stop listening" bolein'
+                    )}
           </p>
         )}
 
@@ -1316,7 +1537,7 @@ export const BotStageHome: React.FC<Props> = ({
               if (effectiveConv === 'SPEAKING') {
                 stopSpeaking();
                 if (handsFreeRef.current && !isPausedRef.current) {
-                  startListeningSession(true);
+                  void startListeningSession(true);
                 } else {
                   setBotState('idle');
                   setConvPhase('IDLE');
@@ -1358,6 +1579,28 @@ export const BotStageHome: React.FC<Props> = ({
           </button>
         </div>
 
+        {/* Visible Retry Voice control when speech-to-text fails or stops */}
+        {effectiveConv === 'ERROR' && !recording && (
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleRetryVoice}
+              className="flex-1 min-h-[50px] rounded-full border-2 border-[var(--main)] bg-[var(--main)] text-[var(--onmain)] font-extrabold text-base cursor-pointer"
+            >
+              🔄 {T('Retry Voice', 'आवाज़ फिर से कोशिश करें', 'Retry Voice')}
+            </button>
+            {mediaRecSupported && !sttEndpointConfigured && (
+              <button
+                type="button"
+                onClick={handleAudioOnlyMicTest}
+                className="min-h-[50px] px-4 rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-xs cursor-pointer"
+              >
+                🎙️ {T('Test Mic Audio Only', 'केवल माइक ऑडियो जाँचें', 'Test Mic Audio Only')}
+              </button>
+            )}
+          </div>
+        )}
+
         {!state.proactive.consent.voice && (
           <div className="smriti-card p-3 flex flex-wrap items-center justify-between gap-2 text-left text-xs">
             <span className="font-bold">
@@ -1374,17 +1617,26 @@ export const BotStageHome: React.FC<Props> = ({
         )}
 
         {voiceNote && (
-          <p className="text-sm font-semibold bg-[var(--peach)] px-4 py-2.5 rounded-2xl border border-[var(--soft)] text-left" role="status">
-            {voiceNote}
-          </p>
+          <div className="bg-[var(--peach)] px-4 py-3 rounded-2xl border border-[var(--soft)] text-left space-y-2" role="status">
+            <p className="text-sm font-semibold">{voiceNote}</p>
+            {effectiveConv !== 'ERROR' && !recording && !handsFreeActive && (
+              <button
+                type="button"
+                onClick={handleRetryVoice}
+                className="px-3.5 py-1.5 rounded-full bg-[var(--card)] border border-[var(--main)] font-bold text-xs cursor-pointer"
+              >
+                🔄 {T('Retry Voice', 'आवाज़ फिर शुरू करें', 'Retry Voice')}
+              </button>
+            )}
+          </div>
         )}
 
-        {/* Captured Fallback Audio Playback (when MediaRecorder recorded audio without external STT) */}
+        {/* Captured Audio Test Playback (clearly labeled audio-only, NOT speech transcription) */}
         {recordedAudio && (
           <div className="smriti-card p-4 text-left space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
               <span>
-                🎧 {T('Recorded Microphone Audio', 'रिकॉर्ड की गई आवाज़', 'Recorded Mic Audio')} ({recordedAudio.durationSeconds}s ·{' '}
+                🎧 {T('Audio Recording Only (No Speech-to-Text)', 'केवल ऑडियो रिकॉर्डिंग (स्पीच-टू-टेक्स्ट नहीं)', 'Audio Recording Only (No STT)')} ({recordedAudio.durationSeconds}s ·{' '}
                 {Math.max(1, Math.round(recordedAudio.blob.size / 1024))} KB · {recordedAudio.mimeType})
               </span>
               <button

@@ -77,6 +77,54 @@ export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
+export function isVoiceSecureContext(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.isSecureContext) return true;
+  const host = window.location?.hostname || '';
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+export async function verifyMicrophonePermission(): Promise<
+  { ok: true } | { ok: false; reason: 'denied' | 'not_found' | 'busy' }
+> {
+  if (typeof navigator === 'undefined') {
+    return { ok: true };
+  }
+
+  try {
+    if (navigator.permissions?.query) {
+      const status = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      if (status.state === 'granted') {
+        return { ok: true };
+      }
+      if (status.state === 'denied') {
+        return { ok: false, reason: 'denied' };
+      }
+    }
+  } catch {
+    // permissions.query('microphone') is unsupported in some browsers; continue to getUserMedia check
+  }
+
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return { ok: true };
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    releaseMediaStream(stream);
+    return { ok: true };
+  } catch (err) {
+    const errName = err instanceof DOMException ? err.name : '';
+    if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+      return { ok: false, reason: 'denied' };
+    }
+    if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      return { ok: false, reason: 'not_found' };
+    }
+    return { ok: false, reason: 'busy' };
+  }
+}
+
 export function getOptionalSttEndpoint(): string {
   try {
     const val = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_STT_ENDPOINT;
