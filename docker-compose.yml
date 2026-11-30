@@ -1,0 +1,9 @@
+services:
+  smriti-seva:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: smriti-seva-web
+    ports:
+      - "${PORT:-8080}:80"
+    restart: unless-stopped

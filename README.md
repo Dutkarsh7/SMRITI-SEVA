@@ -67,6 +67,29 @@ npm run preview
 
 ---
 
+## Run with Docker (One Command — Recommended for Submission Review)
+
+This repository includes a multi-stage `Dockerfile`, `docker-compose.yml`, `nginx.conf` (configured with SPA `try_files` fallback so refreshes do not return `404`), and `.dockerignore`. Zero `.env` files or API keys are needed.
+
+### Prerequisites
+- **Docker** and **Docker Compose**
+
+### Start the Application
+```bash
+docker compose up --build
+```
+
+Then open **http://localhost:8080** in Google Chrome or Microsoft Edge (`localhost` counts as a secure browser origin, so microphone capture, `SpeechRecognition`, `MediaRecorder`, and `speechSynthesis` work without HTTPS setup).
+
+> If port `8080` is already in use on your machine, you can override it without editing files: `PORT=8081 docker compose up --build` (PowerShell: `$env:PORT=8081; docker compose up --build`).
+
+### Stop the Container
+```bash
+docker compose down
+```
+
+---
+
 ## Public Deployment Instructions
 
 Because this is a pure static Vite + React app (`base: './'` in `vite.config.ts`) with no server secrets, it deploys in minutes on any HTTPS static host:
