@@ -37,6 +37,20 @@ export interface BrowserSpeechRecognition {
 
 type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
+export interface VoiceDiagnosticLog {
+  id: string;
+  time: string;
+  source: 'SpeechRecognition' | 'MediaRecorder' | 'STTBackend' | 'SpeechSynthesis';
+  detail: string;
+}
+
+export interface RecordedAudioResult {
+  blob: Blob;
+  url: string;
+  mimeType: string;
+  durationSeconds: number;
+}
+
 export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
@@ -50,8 +64,90 @@ export function isSpeechRecognitionSupported(): boolean {
   return getSpeechRecognitionCtor() !== null;
 }
 
+export function isMediaRecorderSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== 'undefined'
+  );
+}
+
 export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
+}
+
+export function getOptionalSttEndpoint(): string {
+  try {
+    const val = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_STT_ENDPOINT;
+    return (val || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function pickBestAudioMimeType(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+}
+
+export function releaseMediaStream(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // ignore individual track stop errors
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function transcribeWithOptionalBackend(
+  blob: Blob,
+  lang: Language
+): Promise<{ ok: boolean; transcript?: string; reason?: string }> {
+  const endpoint = getOptionalSttEndpoint();
+  if (!endpoint) {
+    return { ok: false, reason: 'not_configured' };
+  }
+
+  try {
+    const formData = new FormData();
+    const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+    formData.append('audio', blob, `recording.${ext}`);
+    formData.append('lang', lang === 'hi' ? 'hi-IN' : 'en-IN');
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      body: formData,
+    });
+
+    if (!response.ok) {
+      return { ok: false, reason: `http_${response.status}` };
+    }
+
+    const data = (await response.json()) as { transcript?: string; text?: string };
+    const transcript = (data.transcript || data.text || '').trim();
+    if (!transcript) {
+      return { ok: false, reason: 'empty_transcript' };
+    }
+
+    return { ok: true, transcript };
+  } catch {
+    return { ok: false, reason: 'network_error' };
+  }
 }
 
 // Preload voices cleanly when browser notifies availability

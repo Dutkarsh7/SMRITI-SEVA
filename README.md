@@ -10,10 +10,11 @@ Smriti Sahyog is an elderly-first, mobile-first memory, daily routine, and famil
 
 ## Features That Work Without Any API Keys
 
-- **Built-in Browser Voice Companion (Web Speech API)**:
-  - Uses `SpeechRecognition` / `webkitSpeechRecognition` for live voice input in **English (`en-IN`)** and **Hindi (`hi-IN`)** (plus **Hinglish** intent matching).
+- **Built-in Browser Voice Companion + Automatic MediaRecorder Fallback**:
+  - **Priority 1:** Tries browser `SpeechRecognition` / `webkitSpeechRecognition` (`en-IN` and `hi-IN`) with `continuous = true`, separate final & interim transcripts, and a 20-second maximum recording window.
+  - **Priority 2–3:** If `SpeechRecognition` fails with `network`, `service-not-allowed`, or is unsupported in your browser, automatically switches to real microphone recording via `MediaRecorder` + `getUserMedia({ audio: true })` (and cleanly releases all mic tracks when stopped).
+  - **Priority 4–5:** If an optional backend endpoint (`VITE_STT_ENDPOINT`) is configured, sends audio there securely; otherwise keeps the `<audio>` recording playable for verification, explains the status clearly, and opens the **"Type instead"** text input fallback.
   - Uses `window.speechSynthesis` for calm, adjustable-speed spoken responses (`Slow` / `Normal`).
-  - Displays clear, honest feedback when speech recognition is unavailable or blocked, with an always-available **"Type instead"** text input fallback.
 - **Local Lightweight Intent Engine (`src/utils/smritiBrain.ts`)**:
   - Understands natural commands locally without cloud AI:
     - *"Hello"* / *"Namaste"*
