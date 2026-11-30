@@ -1,0 +1,1091 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Volume2, Copy, ExternalLink, PhoneCall, MapPin, Bluetooth, CheckCircle2, MicOff } from 'lucide-react';
+import { AppState, BotPose, BotState, ConversationPhase, FamiliarPerson } from '../types';
+import { SmritiBot } from './SmritiBot';
+import { PersonAvatar } from './Illustrations';
+import { BrainResult, ParsedNewReminder, processUserMessage } from '../utils/smritiBrain';
+import {
+  BrowserSpeechRecognition,
+  getSpeechRecognitionCtor,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  speakText,
+  stopSpeaking,
+} from '../utils/speech';
+import { tr } from '../i18n/translations';
+
+export type MainNavTab = 'home' | 'routine' | 'games' | 'memories' | 'chats' | 'connect' | 'settings' | 'mascot' | 'demo';
+
+type StageScene =
+  | { id: 'menu' }
+  | { id: 'call' }
+  | { id: 'callType'; person: 'daughter' | 'son' | 'other' }
+  | { id: 'callGo'; person: 'daughter' | 'son' | 'other'; kind: 'voice' | 'video' }
+  | { id: 'medicine' }
+  | { id: 'medDone' }
+  | { id: 'medLater' }
+  | { id: 'medCheck' }
+  | { id: 'walk' }
+  | { id: 'walking' }
+  | { id: 'welcome' }
+  | { id: 'okLater' }
+  | { id: 'home' }
+  | { id: 'sos' }
+  | { id: 'more' }
+  | { id: 'quiet' }
+  | { id: 'answer'; result: BrainResult };
+
+interface Props {
+  state: AppState;
+  onNavigate: (tab: MainNavTab) => void;
+  onSetConsent: (allowAll: boolean) => void;
+  onDismissConsentLater: () => void;
+  onTogglePause: () => void;
+  onAcknowledgeMedicine: () => void;
+  onSnoozeMedicine: () => void;
+  onAcknowledgeWalk: () => void;
+  onSnoozeWalk: () => void;
+  onCreateReminderFromVoice: (r: ParsedNewReminder) => void;
+  onOpenSos: () => void;
+  onCancelHelp: () => void;
+  onLogChat: (userText: string, smritiText: string) => void;
+  onSelectPerson?: (p: FamiliarPerson) => void;
+}
+
+export const BotStageHome: React.FC<Props> = ({
+  state,
+  onNavigate,
+  onSetConsent,
+  onDismissConsentLater,
+  onTogglePause,
+  onAcknowledgeMedicine,
+  onSnoozeMedicine,
+  onAcknowledgeWalk,
+  onSnoozeWalk,
+  onCreateReminderFromVoice,
+  onOpenSos,
+  onCancelHelp,
+  onLogChat,
+}) => {
+  const lang = state.language;
+  const T = (en: string, hi: string, hg: string) => tr(lang, en, hi, hg);
+
+  const [scene, setScene] = useState<StageScene>({ id: 'menu' });
+  const [botState, setBotState] = useState<BotState>('idle');
+  const [convPhase, setConvPhase] = useState<ConversationPhase>('IDLE');
+  const [heardText, setHeardText] = useState<string>('');
+  const [interimText, setInterimText] = useState<string>('');
+  const [recording, setRecording] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<string>('');
+  const [typeOpen, setTypeOpen] = useState(false);
+  const [typedInput, setTypedInput] = useState('');
+  const [copiedMsg, setCopiedMsg] = useState('');
+
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const lastSpokenRef = useRef<string>(T('Namaste! What shall we do?', 'नमस्ते! आज क्या करें?', 'Namaste! Aaj kya karein?'));
+  const transcriptRef = useRef<string>('');
+
+  const medicineRoutine = state.routines.find((r) => r.category === 'medication' && r.status !== 'completed');
+  const anyMedDoneToday = state.routines.some((r) => r.category === 'medication' && r.status === 'completed');
+  const speechRecSupported = isSpeechRecognitionSupported();
+  const speechSynthSupported = isSpeechSynthesisSupported();
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      stopSpeaking();
+    };
+  }, []);
+
+  const speakBubble = (text: string, stateDuring: BotState = 'speaking') => {
+    if (!text.trim()) return;
+    lastSpokenRef.current = text;
+    if (!state.proactive.consent.voice || !speechSynthSupported) {
+      setBotState('idle');
+      return;
+    }
+    setBotState(stateDuring);
+    speakText(text, lang, state.proactive.speed, () => {
+      setBotState('idle');
+    });
+  };
+
+  const getSceneContent = (): { bubble: string; pose: BotPose; phase: ConversationPhase } => {
+    if (state.proactive.paused && scene.id === 'menu') {
+      return {
+        bubble: T('Check-ins are paused. Tap Resume or talk anytime.', 'हाल-चाल अभी रुके हैं। कभी भी बात करें।', 'Check-ins paused hain. Kabhi bhi baat karein.'),
+        pose: 'paused',
+        phase: 'PAUSED',
+      };
+    }
+
+    switch (scene.id) {
+      case 'menu':
+        return {
+          bubble: T('Namaste! What shall we do?', 'नमस्ते! आज क्या करें?', 'Namaste! Aaj kya karein?'),
+          pose: 'wave',
+          phase: 'IDLE',
+        };
+      case 'call':
+        return {
+          bubble: T('Whom do you want to call?', 'आप किसे फ़ोन करना चाहते हैं?', 'Aap kise call karna chahte hain?'),
+          pose: 'call',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'callType': {
+        const contact = state.emergencyContacts.find((c) => c.roleKey === scene.person) || state.emergencyContacts[0];
+        return {
+          bubble: `${contact?.name || scene.person}. ${T('Voice call or video call?', 'आवाज़ वाली कॉल या वीडियो कॉल?', 'Voice call ya video call?')}`,
+          pose: 'call',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      }
+      case 'callGo':
+        return {
+          bubble:
+            scene.kind === 'video'
+              ? T('Tap the button. WhatsApp opens. Then press the camera icon.', 'बटन दबाएँ। WhatsApp खुलेगा। फिर कैमरे का निशान दबाएँ।', 'Button dabaiye. WhatsApp khulega. Phir camera icon dabaiye.')
+              : T('Tap the big button to call.', 'फ़ोन करने के लिए बड़ा बटन दबाएँ।', 'Call karne ke liye bada button dabaiye.'),
+          pose: 'call',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'medicine':
+        if (!medicineRoutine && anyMedDoneToday) {
+          return {
+            bubble: T('Your medicine is already marked as taken today. Please do not take it again.', 'आज की दवा "ले ली" लिखी है। दोबारा न लें।', 'Aaj ki dawai "le li" likhi hai. Dobara mat lijiye.'),
+            pose: 'medicine',
+            phase: 'WAITING_FOR_REPLY',
+          };
+        }
+        return {
+          bubble: T('Have you taken your medicine?', 'क्या आपने दवा ले ली?', 'Kya aapne dawai le li?'),
+          pose: 'medicine',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'medDone':
+        return {
+          bubble: T('Very good. I have noted it.', 'बहुत अच्छा। मैंने लिख लिया।', 'Bahut accha. Maine note kar liya.'),
+          pose: 'happy',
+          phase: 'IDLE',
+        };
+      case 'medLater':
+        return {
+          bubble: T('Okay. Take the medicine your family or doctor set for you. I will remind you in 10 minutes.', 'ठीक है। परिवार या डॉक्टर की बताई दवा लें। 10 मिनट बाद याद दिलाऊँगी।', 'Theek hai. Family ya doctor ki batayi dawai lijiye. 10 min baad yaad dilaungi.'),
+          pose: 'medicine',
+          phase: 'IDLE',
+        };
+      case 'medCheck':
+        return {
+          bubble: T('Please do not take another dose. Let us ask your family first.', 'दूसरी खुराक न लें। पहले परिवार से पूछते हैं।', 'Doosri dose mat lijiye. Pehle family se poochte hain.'),
+          pose: 'reassure',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'walk':
+        return {
+          bubble: T('Shall we go for the evening walk?', 'शाम की सैर पर चलें?', 'Shaam ki sair par chalein?'),
+          pose: 'walk',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'walking':
+        return {
+          bubble: T('Take your phone with you and tell someone at home. I am with you.', 'फ़ोन साथ रखें और घर पर बता दें। मैं साथ हूँ।', 'Phone saath rakhein aur ghar par bata dein. Main saath hoon.'),
+          pose: 'walk',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'welcome':
+        return {
+          bubble: T('Welcome home. Well done on your walk.', 'घर पर स्वागत है। बहुत अच्छी सैर रही।', 'Welcome home. Bahut acchi sair rahi.'),
+          pose: 'happy',
+          phase: 'IDLE',
+        };
+      case 'okLater':
+        return {
+          bubble: T('Okay. I will remind you in 10 minutes.', 'ठीक है। 10 मिनट बाद याद दिलाऊँगी।', 'Theek hai. 10 minute baad yaad dilaungi.'),
+          pose: 'wave',
+          phase: 'IDLE',
+        };
+      case 'home':
+        return {
+          bubble: T('Do not worry. Stand somewhere safe. Open the map, or show this card to someone.', 'घबराइए मत। सुरक्षित जगह रुकें। नक्शा खोलें या यह कार्ड किसी को दिखाएँ।', 'Ghabraiye mat. Safe jagah rukein. Map kholein ya yeh card kisi ko dikhayein.'),
+          pose: 'home',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'sos':
+        return {
+          bubble: T('I am with you. Stay where you are. You can call family or see the way home.', 'मैं साथ हूँ। वहीं रुकें। परिवार को फ़ोन करें या घर का रास्ता देखें।', 'Main saath hoon. Wahin rukein. Family ko call karein ya ghar ka raasta dekhein.'),
+          pose: 'reassure',
+          phase: 'ESCALATING',
+        };
+      case 'more':
+        return {
+          bubble: T('What would you like to know?', 'आप क्या जानना चाहेंगे?', 'Aap kya jaanna chahenge?'),
+          pose: 'wave',
+          phase: 'WAITING_FOR_REPLY',
+        };
+      case 'quiet':
+        return {
+          bubble: T('Okay. I’ll give you some quiet time.', 'ठीक है। आप आराम करें।', 'Theek hai. Aap aaram karein.'),
+          pose: 'sleep',
+          phase: 'PAUSED',
+        };
+      case 'answer':
+        return {
+          bubble: scene.result.text,
+          pose: scene.result.pose,
+          phase: scene.result.convState,
+        };
+    }
+  };
+
+  const current = getSceneContent();
+  const effectivePose = botState === 'listening' ? 'listening' : botState === 'thinking' ? 'idle' : current.pose;
+  const effectiveConv = botState === 'listening' ? 'LISTENING' : botState === 'thinking' ? 'PROCESSING' : convPhase !== 'IDLE' && scene.id === 'menu' ? convPhase : current.phase;
+
+  const goScene = (next: StageScene, spokenOverride?: string, userChoiceText?: string) => {
+    setScene(next);
+    setConvPhase('WAITING_FOR_REPLY');
+    const dummy = (() => {
+      if (next.id === 'answer') return next.result.text;
+      if (next.id === 'medDone') return T('Very good. I have noted it.', 'बहुत अच्छा। मैंने लिख लिया।', 'Bahut accha. Note kar liya.');
+      if (next.id === 'home') return T('Do not worry. Stand somewhere safe. Show this home card or call family.', 'घबराइए मत। सुरक्षित जगह रुकें। यह होम कार्ड दिखाएँ।', 'Ghabraiye mat. Safe jagah rukein.');
+      return spokenOverride || '';
+    })();
+    if (dummy) speakBubble(dummy, next.id === 'medCheck' || next.id === 'sos' ? 'reassure' : 'speaking');
+    if (userChoiceText && dummy) {
+      onLogChat(userChoiceText, dummy);
+    }
+  };
+
+  const handleVoiceQuery = async (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setHeardText(clean);
+    setInterimText('');
+    setVoiceNote('');
+    setBotState('thinking');
+
+    const res = await processUserMessage(clean, state);
+
+    if (res.repeat) {
+      const toRepeat = lastSpokenRef.current || current.bubble;
+      speakBubble(toRepeat, 'speaking');
+      return;
+    }
+
+    if (res.stop) {
+      stopSpeaking();
+      setScene({ id: 'quiet' });
+      setBotState('idle');
+      setConvPhase('PAUSED');
+      onLogChat(clean, res.text);
+      return;
+    }
+
+    if (res.newReminder) {
+      onCreateReminderFromVoice(res.newReminder);
+    }
+
+    if (res.navigateTab && res.navigateTab !== 'home') {
+      onLogChat(clean, res.text);
+      speakBubble(res.text, 'speaking');
+      onNavigate(res.navigateTab);
+      return;
+    }
+
+    if (res.openStageScene === 'call') {
+      setScene({ id: 'call' });
+      onLogChat(clean, res.text);
+      speakBubble(res.text, 'speaking');
+      return;
+    }
+
+    setScene({ id: 'answer', result: res });
+    onLogChat(clean, res.text);
+    speakBubble(res.text, res.pose === 'reassure' ? 'reassure' : 'speaking');
+
+    if (res.emergency) {
+      onOpenSos();
+    }
+  };
+
+  const handleMicToggle = () => {
+    stopSpeaking();
+
+    if (recording) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setRecording(false);
+      return;
+    }
+
+    const SpeechRec = getSpeechRecognitionCtor();
+    if (!SpeechRec) {
+      setBotState('error');
+      setTypeOpen(true);
+      setVoiceNote(
+        T(
+          'Speech recognition is not supported in this browser. Please type your message below or use Google Chrome / Microsoft Edge on HTTPS.',
+          'इस ब्राउज़र में वॉइस रिकॉर्डिंग उपलब्ध नहीं है। कृपया नीचे टाइप करें या Google Chrome / Edge का उपयोग करें।',
+          'Is browser mein voice recognition available nahi hai. Neeche type karein ya Chrome/Edge use karein.'
+        )
+      );
+      return;
+    }
+
+    try {
+      const rec = new SpeechRec();
+      recognitionRef.current = rec;
+      transcriptRef.current = '';
+      rec.lang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      rec.onstart = () => {
+        setRecording(true);
+        setBotState('listening');
+        setVoiceNote('');
+        setInterimText('');
+      };
+
+      rec.onresult = (event) => {
+        let combined = '';
+        for (let i = 0; i < event.results.length; i++) {
+          combined += event.results[i][0].transcript;
+        }
+        const trimmed = combined.trim();
+        transcriptRef.current = trimmed;
+        setInterimText(trimmed);
+      };
+
+      rec.onerror = (event) => {
+        setRecording(false);
+        setInterimText('');
+        setBotState('error');
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          setTypeOpen(true);
+          setVoiceNote(
+            T(
+              'Microphone permission was denied. Allow microphone access in browser settings or type your message below.',
+              'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें या नीचे लिखकर पूछें।',
+              'Microphone permission denied hai. Browser settings mein mic allow karein ya neeche type karein.'
+            )
+          );
+        } else if (event.error === 'no-speech') {
+          setVoiceNote(
+            T(
+              'No speech was detected. Please tap Speak / Record and speak clearly, or type below.',
+              'कोई आवाज़ सुनाई नहीं दी। कृपया फिर से बोलें या नीचे लिखें।',
+              'Koi aawaz sunai nahi di. Phir se bolein ya neeche type karein.'
+            )
+          );
+        } else {
+          setTypeOpen(true);
+          setVoiceNote(
+            T(
+              `Speech recognition unavailable (${event.error}). Please type your message below.`,
+              `आवाज़ पहचान में समस्या (${event.error})। कृपया नीचे लिखकर बात करें।`,
+              `Voice recognition error (${event.error}). Neeche type karke baat karein.`
+            )
+          );
+        }
+      };
+
+      rec.onend = () => {
+        setRecording(false);
+        const finalTranscript = transcriptRef.current.trim();
+        transcriptRef.current = '';
+        setInterimText('');
+        if (finalTranscript) {
+          handleVoiceQuery(finalTranscript);
+        } else {
+          setBotState((prev) => (prev === 'listening' ? 'idle' : prev));
+        }
+      };
+
+      rec.start();
+    } catch {
+      setRecording(false);
+      setBotState('error');
+      setTypeOpen(true);
+      setVoiceNote(
+        T(
+          'Could not start microphone. Please type your message below.',
+          'माइक्रोफ़ोन शुरू नहीं हो सका। कृपया नीचे लिखकर बात करें।',
+          'Microphone start nahi ho saka. Neeche type karein.'
+        )
+      );
+    }
+  };
+
+  const contactForRole = (roleKey: 'daughter' | 'son' | 'other') =>
+    state.emergencyContacts.find((c) => c.roleKey === roleKey) || state.emergencyContacts[0];
+
+  const primaryContact = state.emergencyContacts.find((c) => c.isPrimary) || state.emergencyContacts[0];
+  const digits = (p?: string) => String(p || '').replace(/[^\d+]/g, '');
+  const whatsappNum = (p?: string) => {
+    let d = digits(p).replace(/^\+/, '').replace(/^0+/, '');
+    if (d.length === 10) d = `91${d}`;
+    return d;
+  };
+
+  const landmarksList = (lang === 'hi' ? state.elderlyProfile.landmarksHi : state.elderlyProfile.landmarks)
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const moodLabel = () => {
+    if (!state.saathiDevice.connected && state.role === 'companion') return T('Not connected', 'कनेक्शन नहीं', 'Connection nahi');
+    if (botState === 'listening') return T('Listening…', 'सुन रही हूँ…', 'Sun rahi hoon…');
+    if (botState === 'thinking') return T('Thinking…', 'सोच रही हूँ…', 'Soch rahi hoon…');
+    if (botState === 'speaking') return T('Speaking…', 'बोल रही हूँ…', 'Bol rahi hoon…');
+    if (botState === 'reassure') return T('I am with you', 'मैं आपके साथ हूँ', 'Main aapke saath hoon');
+    if (botState === 'error') return T('Please try again', 'फिर से कोशिश करें', 'Phir se try karein');
+    if (state.proactive.paused) return T('Check-ins paused', 'हाल-चाल रुके हैं', 'Check-ins paused');
+    return T('Ready', 'तैयार', 'Ready');
+  };
+
+  return (
+    <div className="space-y-4 pb-6">
+      {/* Consent Prompt Card */}
+      {!state.proactive.consentDecided && (
+        <section className="smriti-card p-5 space-y-3">
+          <h2 className="text-xl font-extrabold">{T('May Smriti help like this?', 'क्या स्मृति ऐसे मदद करे?', 'Kya Smriti aise help kare?')}</h2>
+          <p className="text-base opacity-90">
+            {T(
+              'Speak aloud, start gentle check-ins, save chats, and show check-in results to your caregiver. You can change this in Settings.',
+              'बोलकर बताना, खुद हाल पूछना, बातचीत सेव करना और नतीजे देखभाल करने वाले को दिखाना। सेटिंग्स में बदल सकते हैं।',
+              'Bolna, check-ins shuru karna, chat save karna aur results caregiver ko dikhana. Settings mein badal sakte hain.'
+            )}
+          </p>
+          <div className="grid gap-2.5">
+            <button onClick={() => onSetConsent(true)} className="smriti-pill-btn w-full text-lg">
+              {T('Yes, allow all', 'हाँ, सब ठीक', 'Haan, allow')}
+            </button>
+            <button onClick={() => onSetConsent(false)} className="smriti-pill-btn ghost w-full text-lg">
+              {T('No', 'नहीं', 'Nahi')}
+            </button>
+            <button onClick={onDismissConsentLater} className="smriti-pill-btn ghost w-full text-sm">
+              {T('Ask me later', 'बाद में पूछें', 'Baad mein')}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* BOT-LED STAGE */}
+      <section className="text-center pt-1 pb-2 space-y-3">
+        <SmritiBot
+          state={botState}
+          pose={effectivePose}
+          onClick={() => goScene({ id: 'menu' })}
+          ariaLabel="Smriti companion — tap for main menu"
+        />
+
+        <div className="flex flex-col items-center gap-1">
+          <p className="font-extrabold text-base" role="status">
+            {moodLabel()}
+          </p>
+          <span className="inline-block text-xs font-bold tracking-wider px-3 py-0.5 rounded-full border border-[var(--soft)] bg-[var(--card)]">
+            {effectiveConv.replace(/_/g, ' ')}
+          </span>
+        </div>
+
+        {/* Speech Bubble */}
+        <div className="smriti-bubble" aria-live="polite">
+          {current.bubble}
+        </div>
+
+        {/* Live Recognized Interim Speech OR Last Recognized Utterance */}
+        {interimText && (
+          <p className="text-sm font-bold px-4 py-2 rounded-2xl bg-[var(--peach)] border border-[var(--soft)]" aria-live="polite">
+            🎙️ {T('Hearing:', 'सुना:', 'Sun rahi hoon:')} “{interimText}”
+          </p>
+        )}
+        {!interimText && heardText && (
+          <p className="text-sm font-semibold opacity-80">
+            {T('You said:', 'आपने कहा:', 'Aapne kaha:')} “{heardText}”
+          </p>
+        )}
+
+        {/* Record Button */}
+        <button
+          type="button"
+          onClick={handleMicToggle}
+          aria-pressed={recording}
+          className={`w-full min-h-[62px] rounded-full border-3 font-extrabold text-xl flex items-center justify-center gap-2 transition cursor-pointer ${
+            recording
+              ? 'bg-[var(--danger)] border-[var(--danger)] text-white'
+              : 'bg-[var(--main)] border-[var(--main)] text-[var(--onmain)]'
+          }`}
+        >
+          {!speechRecSupported && !recording ? <MicOff className="w-5 h-5" /> : null}
+          <span>
+            {recording
+              ? `■ ${T('Stop recording', 'रोकें', 'Recording rokein')}`
+              : `🎤 ${T('Speak / Record', 'बोलें / रिकॉर्ड करें', 'Bolein / Record')}`}
+          </span>
+        </button>
+
+        {/* 3-Button Control Row: Repeat / Stop / Pause */}
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={() => speakBubble(lastSpokenRef.current || current.bubble, 'speaking')}
+            className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
+          >
+            🔁 {T('Repeat', 'दोहराएँ', 'Repeat')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                recognitionRef.current?.abort();
+              } catch {
+                // ignore
+              }
+              stopSpeaking();
+              setRecording(false);
+              setBotState('idle');
+              setScene({ id: 'menu' });
+            }}
+            className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
+          >
+            ⏹ {T('Stop', 'रोकें', 'Stop')}
+          </button>
+          <button
+            type="button"
+            onClick={onTogglePause}
+            className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
+          >
+            {state.proactive.paused
+              ? `▶ ${T('Resume', 'फिर शुरू', 'Resume')}`
+              : `⏸ ${T('Pause', 'विराम', 'Pause')}`}
+          </button>
+        </div>
+
+        {voiceNote && (
+          <p className="text-sm font-semibold bg-[var(--peach)] px-4 py-2.5 rounded-2xl border border-[var(--soft)]" role="status">
+            {voiceNote}
+          </p>
+        )}
+
+        {/* Interactive Scene Choices */}
+        <div className="pt-2 space-y-2.5 text-left">
+          {scene.id === 'menu' && (
+            <div className="grid grid-cols-2 gap-2.5">
+              {[
+                { icon: '📞', label: T('Call family', 'परिवार को फ़ोन', 'Family ko call'), onClick: () => goScene({ id: 'call' }, T('Whom do you want to call?', 'आप किसे फ़ोन करना चाहते हैं?', 'Aap kise call karna chahte hain?')) },
+                { icon: '💊', label: T('Medicine', 'दवा', 'Dawai'), onClick: () => goScene({ id: 'medicine' }, T('Have you taken your medicine?', 'क्या आपने दवा ले ली?', 'Kya aapne dawai le li?')) },
+                { icon: '🚶', label: T('Evening walk', 'शाम की सैर', 'Shaam ki sair'), onClick: () => goScene({ id: 'walk' }, T('Shall we go for the evening walk?', 'शाम की सैर पर चलें?', 'Shaam ki sair par chalein?')) },
+                { icon: '🏠', label: T('Take me home', 'मुझे घर ले चलो', 'Mujhe ghar le chalo'), onClick: () => goScene({ id: 'home' }) },
+                { icon: '🧩', label: T('Memory game', 'याददाश्त का खेल', 'Memory game'), onClick: () => onNavigate('games') },
+                { icon: '🖼', label: T('Memory Box', 'यादों का बक्सा', 'Memory Box'), onClick: () => onNavigate('memories') },
+              ].map((tile) => (
+                <button
+                  key={tile.label}
+                  type="button"
+                  onClick={tile.onClick}
+                  className="smriti-card min-h-[104px] p-3 flex flex-col items-center justify-center gap-1 hover:border-[var(--main)] transition cursor-pointer"
+                >
+                  <span className="text-3xl" aria-hidden="true">{tile.icon}</span>
+                  <strong className="text-base text-center">{tile.label}</strong>
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => goScene({ id: 'more' })}
+                className="col-span-2 smriti-card min-h-[68px] p-3 flex items-center justify-center gap-2 hover:border-[var(--main)] transition cursor-pointer"
+              >
+                <span className="text-2xl">💬</span>
+                <strong className="text-base">{T('Try Voice Commands & Quick Questions', 'त्वरित सवाल और कमांड देखें', 'Voice Commands & Questions')}</strong>
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'call' && (
+            <div className="grid gap-2.5">
+              {(['daughter', 'son', 'other'] as const).map((k) => {
+                const c = contactForRole(k);
+                const roleName = k === 'daughter' ? T('Daughter', 'बेटी', 'Beti') : k === 'son' ? T('Son', 'बेटा', 'Beta') : T('Other family', 'अन्य परिवार', 'Koi aur');
+                return (
+                  <div key={k} className="smriti-card p-3.5 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-extrabold">
+                        {roleName}: {c?.name}
+                      </p>
+                      <p className="text-xs opacity-75">{c?.phone}</p>
+                    </div>
+                    <div className="flex gap-2">
+                      <a href={`tel:${digits(c?.phone)}`} className="smriti-pill-btn min-h-[44px] px-4 text-sm no-underline">
+                        <PhoneCall className="w-4 h-4" /> {T('Call', 'कॉल', 'Call')}
+                      </a>
+                      <button
+                        onClick={() => goScene({ id: 'callType', person: k })}
+                        className="smriti-pill-btn ghost min-h-[44px] px-3 text-sm"
+                      >
+                        {T('More', 'अन्य', 'More')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'callType' && (
+            <div className="grid gap-2.5">
+              <button onClick={() => goScene({ id: 'callGo', person: scene.person, kind: 'voice' })} className="smriti-pill-btn w-full text-lg">
+                📞 {T('Voice call', 'आवाज़ कॉल', 'Voice call')}
+              </button>
+              <button onClick={() => goScene({ id: 'callGo', person: scene.person, kind: 'video' })} className="smriti-pill-btn w-full text-lg">
+                🎥 {T('Video call', 'वीडियो कॉल', 'Video call')}
+              </button>
+              <button onClick={() => goScene({ id: 'call' })} className="smriti-pill-btn ghost w-full">
+                {T('Call someone else', 'किसी और को फ़ोन', 'Kisi aur ko call')}
+              </button>
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'callGo' && (() => {
+            const c = contactForRole(scene.person);
+            const num = digits(c?.phone);
+            return (
+              <div className="smriti-card p-5 text-center space-y-3">
+                <p className="font-bold">{c?.name}</p>
+                <p className="text-2xl font-extrabold">{c?.phone}</p>
+                {scene.kind === 'video' ? (
+                  <a
+                    href={`https://wa.me/${whatsappNum(num)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="smriti-pill-btn w-full text-lg no-underline"
+                  >
+                    🎥 {T('Open WhatsApp', 'WhatsApp खोलें', 'WhatsApp kholein')} <ExternalLink className="w-4 h-4" />
+                  </a>
+                ) : (
+                  <a href={`tel:${num}`} className="smriti-pill-btn w-full text-lg no-underline">
+                    <PhoneCall className="w-5 h-5" /> {T('Call Now', 'फ़ोन करें', 'Call karein')}
+                  </a>
+                )}
+                <button
+                  onClick={() => {
+                    navigator.clipboard?.writeText(num);
+                    setCopiedMsg(T('Number copied', 'नंबर कॉपी हो गया', 'Number copy ho gaya'));
+                  }}
+                  className="smriti-pill-btn ghost w-full"
+                >
+                  <Copy className="w-4 h-4" /> {copiedMsg || T('Copy number', 'नंबर कॉपी करें', 'Number copy karein')}
+                </button>
+                <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                  {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+                </button>
+              </div>
+            );
+          })()}
+
+          {scene.id === 'medicine' && (
+            <div className="grid gap-2.5">
+              {!medicineRoutine && anyMedDoneToday ? (
+                <button onClick={() => goScene({ id: 'call' })} className="smriti-pill-btn w-full text-lg">
+                  📞 {T('Call family', 'परिवार को फ़ोन', 'Family ko call')}
+                </button>
+              ) : (
+                <>
+                  <button
+                    onClick={() => {
+                      onAcknowledgeMedicine();
+                      goScene({ id: 'medDone' }, T('Very good. I have noted it.', 'बहुत अच्छा। मैंने लिख लिया।', 'Bahut accha. Maine note kar liya.'));
+                    }}
+                    className="smriti-pill-btn w-full text-lg"
+                  >
+                    ✅ {T('Yes, I took it', 'हाँ, ले ली', 'Haan, le li')}
+                  </button>
+                  <button
+                    onClick={() => {
+                      onSnoozeMedicine();
+                      goScene({ id: 'medLater' });
+                    }}
+                    className="smriti-pill-btn ghost w-full text-lg"
+                  >
+                    {T('Not yet', 'अभी नहीं', 'Abhi nahi')}
+                  </button>
+                  <button onClick={() => goScene({ id: 'medCheck' })} className="smriti-pill-btn ghost w-full text-lg">
+                    {T('I am not sure', 'याद नहीं', 'Yaad nahi')}
+                  </button>
+                </>
+              )}
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {(scene.id === 'medLater' || scene.id === 'medCheck' || scene.id === 'medDone' || scene.id === 'welcome' || scene.id === 'okLater' || scene.id === 'quiet') && (
+            <div className="grid gap-2.5">
+              {scene.id === 'medCheck' && (
+                <button onClick={() => goScene({ id: 'call' })} className="smriti-pill-btn w-full text-lg">
+                  📞 {T('Call family', 'परिवार को फ़ोन', 'Family ko call')}
+                </button>
+              )}
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'walk' && (
+            <div className="grid gap-2.5">
+              <button onClick={() => goScene({ id: 'walking' })} className="smriti-pill-btn w-full text-lg">
+                🚶 {T('Yes, let us go', 'हाँ, चलो', 'Haan, chalo')}
+              </button>
+              <button
+                onClick={() => {
+                  onSnoozeWalk();
+                  goScene({ id: 'okLater' });
+                }}
+                className="smriti-pill-btn ghost w-full"
+              >
+                {T('Remind me later', 'बाद में याद दिलाना', 'Baad mein yaad dilana')}
+              </button>
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'walking' && (
+            <div className="grid gap-2.5">
+              <button
+                onClick={() => {
+                  onAcknowledgeWalk();
+                  goScene({ id: 'welcome' });
+                }}
+                className="smriti-pill-btn w-full text-lg"
+              >
+                🏠 {T('I am back home', 'मैं घर आ गया / गई', 'Main ghar aa gaya / gayi')}
+              </button>
+              <button onClick={() => goScene({ id: 'home' })} className="smriti-pill-btn w-full text-lg">
+                {T('I forgot the way', 'रास्ता भूल गया / गई', 'Raasta bhool gaya / gayi')}
+              </button>
+              <button onClick={() => goScene({ id: 'call' })} className="smriti-pill-btn ghost w-full">
+                📞 {T('Call family', 'परिवार को फ़ोन', 'Family ko call')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'home' && (
+            <div className="space-y-3">
+              <div className="smriti-card border-4 border-[var(--accent)] p-5 space-y-2">
+                <h3 className="text-xl font-extrabold flex items-center gap-2">
+                  <span>🏠</span> {T('My home is here', 'मेरा घर यहाँ है', 'Mera ghar yahan hai')}
+                </h3>
+                <p className="text-lg font-bold">
+                  {lang === 'hi' ? state.elderlyProfile.homeAddressHi : state.elderlyProfile.homeAddress}
+                </p>
+                {landmarksList.length > 0 && (
+                  <ol className="smriti-path text-base">
+                    {landmarksList.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                )}
+                <p className="text-sm font-bold pt-1">
+                  📞 {primaryContact?.name} · {primaryContact?.phone}
+                </p>
+              </div>
+
+              <a
+                href={`https://www.google.com/maps/dir/?api=1&travelmode=walking&destination=${encodeURIComponent(
+                  state.elderlyProfile.homeAddress
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="smriti-pill-btn w-full text-lg no-underline"
+              >
+                <MapPin className="w-5 h-5" /> {T('Open walking directions', 'पैदल रास्ता खोलें', 'Paidal raasta kholein')}
+              </a>
+              <p className="text-xs font-semibold opacity-80 px-2">
+                {T(
+                  'Opens Google Maps. Turn on location there. Smriti cannot see where you are.',
+                  'Google Maps खुलेगा। वहाँ लोकेशन चालू करें। स्मृति आपकी जगह नहीं देख सकती।',
+                  'Google Maps khulega. Wahan location on karein. Smriti aapki jagah nahi dekh sakti.'
+                )}
+              </p>
+
+              {landmarksList.length > 0 && (
+                <button onClick={() => speakBubble(landmarksList.join('. '), 'speaking')} className="smriti-pill-btn ghost w-full">
+                  <Volume2 className="w-5 h-5" /> {T('Read the way to me', 'रास्ता पढ़कर सुनाएँ', 'Raasta padhkar sunayein')}
+                </button>
+              )}
+              <button onClick={() => goScene({ id: 'call' })} className="smriti-pill-btn w-full">
+                📞 {T('Call family', 'परिवार को फ़ोन', 'Family ko call')}
+              </button>
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'more' && (
+            <div className="grid gap-2">
+              {[
+                T('Hello', 'नमस्ते', 'Hello'),
+                T("What is today's date?", 'आज की तारीख क्या है?', "What is today's date?"),
+                T('Remind me to take medicine', 'दवाई लेना याद दिलाओ', 'Remind me to take medicine'),
+                T('Show my medicines', 'मेरी दवाइयाँ दिखाओ', 'Show my medicines'),
+                T('Call my family', 'परिवार को फ़ोन लगाओ', 'Call my family'),
+                T('Tell me a joke', 'एक चुटकुला सुनाओ', 'Tell me a joke'),
+                T('Repeat your response', 'फिर से बोलिए', 'Repeat your response'),
+              ].map((q) => (
+                <button key={q} onClick={() => handleVoiceQuery(q)} className="smriti-pill-btn ghost w-full justify-start text-left">
+                  {q}
+                </button>
+              ))}
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+
+          {scene.id === 'answer' && (
+            <div className="grid gap-2">
+              {scene.result.actions.map((act) => {
+                if (act === 'call' || act.startsWith('call:')) {
+                  const role = act.split(':')[1] as 'daughter' | 'son' | 'other' | undefined;
+                  return (
+                    <button
+                      key={act}
+                      onClick={() => goScene(role ? { id: 'callType', person: role } : { id: 'call' })}
+                      className="smriti-pill-btn w-full"
+                    >
+                      📞 {T('Call family', 'परिवार को फ़ोन', 'Family ko call')}
+                    </button>
+                  );
+                }
+                if (act === 'medicine') {
+                  return (
+                    <button key={act} onClick={() => goScene({ id: 'medicine' })} className="smriti-pill-btn w-full">
+                      💊 {T('Confirm Medicine', 'दवाई की पुष्टि करें', 'Medicine Confirm')}
+                    </button>
+                  );
+                }
+                if (act === 'routine') {
+                  return (
+                    <button key={act} onClick={() => onNavigate('routine')} className="smriti-pill-btn w-full">
+                      ⏰ {T('Open My Day & Medicines', 'मेरा दिन और दवाइयाँ खोलें', 'Open My Day')}
+                    </button>
+                  );
+                }
+                if (act === 'photos') {
+                  return (
+                    <button key={act} onClick={() => onNavigate('memories')} className="smriti-pill-btn w-full">
+                      🖼 {T('Open my memories', 'मेरी यादें खोलें', 'Meri yaadein kholein')}
+                    </button>
+                  );
+                }
+                if (act === 'game') {
+                  return (
+                    <button key={act} onClick={() => onNavigate('games')} className="smriti-pill-btn w-full">
+                      🧩 {T('Memory game', 'याददाश्त का खेल', 'Memory game')}
+                    </button>
+                  );
+                }
+                if (act === 'home') {
+                  return (
+                    <button key={act} onClick={() => goScene({ id: 'home' })} className="smriti-pill-btn w-full">
+                      🏠 {T('Take me home', 'घर का रास्ता', 'Ghar ka raasta')}
+                    </button>
+                  );
+                }
+                if (act === 'sos112') {
+                  return (
+                    <a key={act} href="tel:112" className="smriti-pill-btn help w-full no-underline">
+                      📞 Call 112
+                    </a>
+                  );
+                }
+                if (act === 'helpline') {
+                  return (
+                    <a key={act} href="tel:14416" className="smriti-pill-btn w-full no-underline">
+                      📞 Tele-MANAS 14416
+                    </a>
+                  );
+                }
+                if (act === 'notNow') {
+                  return (
+                    <button key={act} onClick={() => goScene({ id: 'quiet' })} className="smriti-pill-btn ghost w-full">
+                      {T('Not now', 'अभी नहीं', 'Abhi nahi')}
+                    </button>
+                  );
+                }
+                return null;
+              })}
+              <button onClick={() => goScene({ id: 'menu' })} className="smriti-pill-btn ghost w-full">
+                {T('Main menu', 'मुख्य मेनू', 'Main menu')}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Text Fallback ("Type instead") */}
+        <details open={typeOpen} onToggle={(e) => setTypeOpen((e.target as HTMLDetailsElement).open)} className="smriti-card p-3.5 text-left">
+          <summary className="font-bold cursor-pointer list-none flex items-center justify-between px-2">
+            <span>⌨️ {T('Type instead', 'लिखकर बताएँ', 'Type karke batayein')}</span>
+            <span className="text-xs opacity-70">{T('Always works without mic', 'बिना माइक के भी काम करता है', 'Text fallback')}</span>
+          </summary>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleVoiceQuery(typedInput);
+              setTypedInput('');
+            }}
+            className="flex flex-wrap gap-2 mt-3"
+          >
+            <input
+              value={typedInput}
+              onChange={(e) => setTypedInput(e.target.value)}
+              placeholder={T('Type: Hello, Show my medicines, Tell me a joke…', 'लिखें: नमस्ते, दवा दिखाओ, चुटकुला सुनाओ…', 'Type: Hello, medicines, joke…')}
+              className="flex-1 min-w-[180px] min-h-[50px] px-4 rounded-full border-2 border-[var(--main)] bg-[var(--bg)] text-[var(--ink)]"
+            />
+            <button type="submit" className="smriti-pill-btn">
+              {T('Send', 'भेजें', 'Bhejein')}
+            </button>
+          </form>
+        </details>
+      </section>
+
+      {/* Big Red SOS Help Button + Direct Telephone Links */}
+      <div className="space-y-2">
+        <button onClick={onOpenSos} className="smriti-pill-btn help w-full text-2xl min-h-[64px]">
+          🆘 {T('Need Help', 'मदद चाहिए', 'Madad Chahiye')}
+        </button>
+        {primaryContact && (
+          <div className="grid grid-cols-2 gap-2">
+            <a href={`tel:${digits(primaryContact.phone)}`} className="smriti-pill-btn ghost w-full text-sm no-underline">
+              <PhoneCall className="w-4 h-4 text-[var(--main)]" /> {T('Call', 'कॉल:', 'Call')} {primaryContact.name.split(' ')[0]}
+            </a>
+            <a href="tel:112" className="smriti-pill-btn ghost w-full text-sm no-underline">
+              <PhoneCall className="w-4 h-4 text-[var(--danger)]" /> {T('Emergency 112', 'आपातकाल 112', 'Emergency 112')}
+            </a>
+          </div>
+        )}
+      </div>
+
+      {/* Active Help Status Box */}
+      {state.activeHelp && (state.activeHelp.status === 'open' || state.activeHelp.status === 'acknowledged') && (
+        <div className="smriti-card border-4 border-[var(--danger)] p-5 space-y-2 text-center" role="status">
+          <p className="font-extrabold text-lg">
+            {state.activeHelp.status === 'open'
+              ? T('Help alert sent. Waiting for your caregiver to see it.', 'मदद का संदेश भेजा गया। देखभाल करने वाले का इंतज़ार है।', 'Help alert bhej diya. Caregiver ka wait hai.')
+              : T('Your caregiver has seen it and is responding.', 'देखभाल करने वाले ने देख लिया है और मदद कर रहे हैं।', 'Caregiver ne dekh liya hai, madad aa rahi hai.')}
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <a href="tel:112" className="smriti-pill-btn help no-underline">
+              📞 {T('Urgent? Call 112', 'बहुत ज़रूरी? 112', 'Call 112')}
+            </a>
+            <button onClick={onCancelHelp} className="smriti-pill-btn ghost">
+              {T('Cancel', 'रद्द करें', 'Cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* My Memory Box Featured Card */}
+      <section className="smriti-card p-5 text-center space-y-2">
+        <div className="pointer-events-none flex justify-center">
+          <SmritiBot state="idle" pose="photos" mini />
+        </div>
+        <h2 className="text-2xl font-extrabold">{T('My Memory Box', 'मेरा यादों का बक्सा', 'Mera Memory Box')}</h2>
+        <p className="text-base opacity-85">
+          {T('Your favourite people, places, and moments.', 'आपके प्यारे लोग, जगहें और पल।', 'Aapke favourite log, jagah aur pal.')}
+        </p>
+        <button onClick={() => onNavigate('memories')} className="smriti-pill-btn w-full text-lg">
+          {T('Open my memories', 'मेरी यादें खोलें', 'Meri yaadein kholein')}
+        </button>
+      </section>
+
+      {/* Familiar People Quick Cards */}
+      <section className="smriti-card p-5 space-y-3">
+        <h2 className="text-xl font-extrabold">{T('People Who Love You', 'आपके अपने लोग', 'Aapke Apne Log')}</h2>
+        <div className="grid grid-cols-2 gap-2.5">
+          {state.familiarPeople.map((person) => (
+            <button
+              key={person.id}
+              onClick={() => speakBubble(lang === 'hi' ? person.voiceGreetingHi : person.voiceGreeting, 'speaking')}
+              className="p-3 rounded-2xl border-2 border-[var(--soft)] bg-[var(--bg)] text-left flex items-center gap-2.5 hover:border-[var(--main)] transition cursor-pointer"
+            >
+              <PersonAvatar type={person.avatarType} photoUrl={person.photoUrl} name={person.name} className="w-12 h-12" />
+              <div className="min-w-0">
+                <p className="font-bold text-sm truncate">{person.name}</p>
+                <p className="text-xs opacity-75 truncate">{lang === 'hi' ? person.relationshipHi : person.relationship}</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* My Companion Connection Card */}
+      <section className="smriti-card p-5 text-center space-y-2.5">
+        <h2 className="text-xl font-extrabold">{T('My Companion', 'मेरा साथी', 'Mera Saathi')}</h2>
+        <div className="flex items-center justify-center gap-2 flex-wrap">
+          <span className="font-bold">Smriti Companion</span>
+          <span
+            className={`px-3 py-0.5 rounded-full text-xs font-extrabold border ${
+              state.saathiDevice.connected ? 'bg-[#2f6b32] border-[#2f6b32] text-white' : 'border-current opacity-80'
+            }`}
+          >
+            {state.saathiDevice.connected ? `✓ ${T('Connected', 'जुड़ा हुआ', 'Connected')}` : `✕ ${T('Disconnected', 'जुड़ा नहीं है', 'Disconnected')}`}
+          </span>
+        </div>
+        <button onClick={() => onNavigate('connect')} className="smriti-pill-btn w-full text-lg">
+          <Bluetooth className="w-5 h-5" /> {T('Connect My Bot', 'मेरा बॉट जोड़ें', 'Mera Bot Jodein')}
+        </button>
+      </section>
+
+      {/* Today's Quick Routine Summary */}
+      <section className="smriti-card p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xl font-extrabold">{T('Today’s Plan', 'आज की दिनचर्या', 'Aaj ka Plan')}</h2>
+          <button onClick={() => onNavigate('routine')} className="text-sm font-bold underline">
+            {T('See all', 'सभी देखें', 'Sab dekhein')}
+          </button>
+        </div>
+        <div className="space-y-2">
+          {state.routines.slice(0, 4).map((r) => (
+            <div key={r.id} className="p-3 rounded-2xl border-2 border-[var(--soft)] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className={`font-bold text-sm truncate ${r.status === 'completed' ? 'line-through opacity-70' : ''}`}>
+                  {lang === 'hi' ? r.titleHi : r.title}
+                </p>
+                <p className="text-xs opacity-75">{r.time}</p>
+              </div>
+              {r.status === 'completed' ? (
+                <CheckCircle2 className="w-5 h-5 text-[var(--main)] shrink-0" />
+              ) : (
+                <button
+                  onClick={() => onNavigate('routine')}
+                  className="px-3 py-1 rounded-full border border-[var(--main)] text-xs font-bold shrink-0"
+                >
+                  {T('Open', 'खोलें', 'Open')}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};

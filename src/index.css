@@ -1,0 +1,413 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #F5EFE3;
+  --card: #FFFBF3;
+  --ink: #2A3018;
+  --ink-muted: #5F644A;
+  --main: #4F5B2A;
+  --onmain: #F5EFE3;
+  --accent: #B8892D;
+  --soft: #D8C9A8;
+  --terracotta: #C97A5B;
+  --peach: #FBE8DA;
+  --danger: #9B2C1F;
+  --header-bg: #4F5B2A;
+  --nav-bg: #1d2314;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #28301C;
+  --card: #323D25;
+  --ink: #F3EFD9;
+  --ink-muted: #C9CAAE;
+  --main: #D2CF9A;
+  --onmain: #28301C;
+  --accent: #E0B963;
+  --soft: #56603F;
+  --terracotta: #DF8D6E;
+  --peach: #3F4B2F;
+  --danger: #C84533;
+  --header-bg: #1d2314;
+  --nav-bg: #171D10;
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    font-family: "Mukta", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--ink);
+    font-size: 1.12rem;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* Text size accessibility scaling */
+html.text-scale-normal {
+  font-size: 16px;
+}
+html.text-scale-large {
+  font-size: 18.5px;
+}
+html.text-scale-xlarge {
+  font-size: 21px;
+}
+
+/* High contrast override */
+html.high-contrast {
+  --bg: #FFFFFF;
+  --card: #FFFFFF;
+  --ink: #111408;
+  --ink-muted: #222614;
+  --soft: #2A3018;
+}
+html.high-contrast[data-theme="dark"] {
+  --bg: #0E1209;
+  --card: #181F10;
+  --ink: #FFFFFF;
+  --ink-muted: #F3EFD9;
+  --soft: #F3EFD9;
+}
+
+/* Reduced motion */
+html.reduced-motion *,
+html.reduced-motion *::before,
+html.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot * {
+    animation: none !important;
+  }
+}
+
+/* Organic Curved Header Blob */
+.smriti-header-blob {
+  background: var(--header-bg);
+  color: #F5EFE3;
+  text-align: center;
+  padding: 18px 16px 42px;
+  border-radius: 0 0 55% 45% / 0 0 40px 64px;
+}
+
+/* Card & Surface styling matching HTML UI */
+.smriti-card {
+  background: var(--card);
+  border: 2px solid var(--soft);
+  border-radius: 30px;
+  color: var(--ink);
+}
+
+.smriti-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 52px;
+  padding: 10px 22px;
+  border-radius: 99px;
+  border: 2px solid var(--main);
+  background: var(--main);
+  color: var(--onmain);
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.smriti-pill-btn:hover {
+  opacity: 0.94;
+}
+
+.smriti-pill-btn.ghost {
+  background: transparent;
+  color: var(--ink);
+}
+
+.smriti-pill-btn.help {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #FFFFFF;
+}
+
+/* Speech bubble with upward pointer triangle */
+.smriti-bubble {
+  position: relative;
+  background: var(--card);
+  border: 3px solid var(--main);
+  border-radius: 28px;
+  padding: 16px 20px;
+  font-size: 1.28rem;
+  font-weight: 800;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.smriti-bubble::before {
+  content: "";
+  position: absolute;
+  top: -11px;
+  left: calc(50% - 10px);
+  width: 16px;
+  height: 16px;
+  background: var(--card);
+  border: solid var(--main);
+  border-width: 3px 0 0 3px;
+  transform: rotate(45deg);
+}
+
+/* Walking landmarks path */
+.smriti-path {
+  margin: 8px 0;
+  padding-left: 1.3em;
+}
+.smriti-path li {
+  margin: 4px 0;
+  padding: 6px 10px;
+  border-left: 4px dashed var(--accent);
+}
+
+/* Floating Dark Bottom Nav Bar */
+.smriti-floating-nav {
+  position: fixed;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(96vw, 560px);
+  display: flex;
+  background: var(--nav-bg);
+  border-radius: 99px;
+  padding: 6px;
+  z-index: 40;
+  box-shadow: 0 12px 30px rgba(29, 35, 20, 0.25);
+}
+
+.smriti-floating-nav button {
+  flex: 1;
+  min-height: 54px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: #F5EFE3;
+  border-radius: 99px;
+  font-weight: 700;
+  font-size: 0.78rem;
+  line-height: 1.15;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.smriti-floating-nav button[aria-current="page"] {
+  background: #F5EFE3;
+  color: #1d2314;
+}
+
+/* Companion Expressions & Pose Animations (exact SVG state machine from HTML) */
+.bot svg {
+  width: min(100%, 245px);
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+.bot.mini svg {
+  width: 96px;
+}
+.bot.mini * {
+  animation: none !important;
+}
+.bot .eyes-open,
+.bot .eyes-think,
+.bot .eyes-closed,
+.bot .mouth,
+.bot .dots,
+.bot .rings,
+.bot .heart,
+.bot .prop {
+  display: none;
+}
+
+.bot .head {
+  transform-origin: 120px 150px;
+  animation: bot-float 4s ease-in-out infinite;
+}
+.bot .sprout {
+  transform-origin: 120px 46px;
+  animation: bot-sway 3s ease-in-out infinite;
+}
+.bot .eyes-happy {
+  transform-origin: 120px 100px;
+  animation: bot-blink 5s infinite;
+}
+
+.bot[data-state="listening"] .eyes-happy,
+.bot[data-state="thinking"] .eyes-happy,
+.bot[data-state="offline"] .eyes-happy,
+.bot[data-pose="sleep"] .eyes-happy {
+  display: none;
+}
+
+.bot[data-state="listening"] .eyes-open,
+.bot[data-state="listening"] .rings,
+.bot[data-state="thinking"] .eyes-think,
+.bot[data-state="thinking"] .dots,
+.bot[data-state="speaking"] .mouth,
+.bot[data-state="reassure"] .heart,
+.bot[data-state="offline"] .eyes-closed,
+.bot[data-pose="sleep"] .eyes-closed {
+  display: inline;
+}
+
+.bot[data-pose="reassure"] .heart {
+  display: none;
+}
+
+.bot[data-pose="wave"] .p-wave,
+.bot[data-pose="call"] .p-call,
+.bot[data-pose="medicine"] .p-medicine,
+.bot[data-pose="walk"] .p-walk,
+.bot[data-pose="home"] .p-home,
+.bot[data-pose="game"] .p-game,
+.bot[data-pose="happy"] .p-happy,
+.bot[data-pose="heart"] .p-heart,
+.bot[data-pose="listening"] .p-listening,
+.bot[data-pose="speaking"] .p-speaking,
+.bot[data-pose="memory"] .p-memory,
+.bot[data-pose="reminder"] .p-reminder,
+.bot[data-pose="reassure"] .p-reassure,
+.bot[data-pose="photos"] .p-photos,
+.bot[data-pose="sleep"] .p-sleep,
+.bot[data-pose="help"] .p-help,
+.bot[data-pose="paused"] .p-paused,
+.bot[data-pose="error"] .p-error {
+  display: inline;
+}
+
+.bot .rings circle {
+  transform-origin: 120px 108px;
+  animation: bot-ring 1.4s ease-out infinite;
+}
+.bot .dots circle {
+  animation: bot-dot 1s infinite;
+}
+.bot .dots circle:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.bot .dots circle:nth-child(3) {
+  animation-delay: 0.4s;
+}
+.bot .mouth {
+  transform-origin: 120px 122px;
+  animation: bot-talk 0.35s ease-in-out infinite alternate;
+}
+.bot[data-state="reassure"] .head {
+  animation: bot-nod 2.4s ease-in-out infinite;
+}
+.bot .heart {
+  transform-origin: 205px 45px;
+  animation: bot-beat 1.2s ease-in-out infinite;
+}
+.bot .hand {
+  transform-box: fill-box;
+  transform-origin: 50% 90%;
+  animation: bot-wave 1s ease-in-out infinite;
+}
+.bot .waves path {
+  animation: bot-dot 1s infinite;
+}
+.bot[data-pose="walk"] .body,
+.bot[data-pose="walk"] .head {
+  animation: bot-step 0.8s ease-in-out infinite;
+}
+.bot .foot {
+  animation: bot-foot 0.8s ease-in-out infinite;
+}
+.bot .foot.right {
+  animation-delay: 0.4s;
+}
+.bot .pin,
+.bot .cardfloat,
+.bot .zzz {
+  animation: bot-pin 1.8s ease-in-out infinite;
+}
+.bot .late {
+  animation-delay: 0.6s;
+}
+.bot .spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-beat 0.9s ease-in-out infinite;
+}
+.bot .pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-beat 1.6s ease-in-out 2;
+}
+.bot[data-pose="happy"] svg {
+  animation: bot-hop 0.8s ease-in-out 3;
+}
+.bot[data-state="offline"] svg {
+  filter: grayscale(0.8);
+  opacity: 0.7;
+}
+.bot[data-state="offline"] *,
+.bot[data-pose="paused"] * {
+  animation: none !important;
+}
+
+@keyframes bot-float {
+  50% { transform: translateY(-3px); }
+}
+@keyframes bot-sway {
+  50% { transform: rotate(6deg); }
+}
+@keyframes bot-blink {
+  94%, 100% { transform: scaleY(1); }
+  97% { transform: scaleY(0.1); }
+}
+@keyframes bot-ring {
+  from { transform: scale(0.8); opacity: 1; }
+  to { transform: scale(1.08); opacity: 0; }
+}
+@keyframes bot-dot {
+  50% { opacity: 0.2; }
+}
+@keyframes bot-talk {
+  from { transform: scaleY(0.3); }
+  to { transform: scaleY(1.2); }
+}
+@keyframes bot-nod {
+  50% { transform: rotate(-5deg); }
+}
+@keyframes bot-beat {
+  50% { transform: scale(1.25); }
+}
+@keyframes bot-wave {
+  50% { rotate: 28deg; }
+}
+@keyframes bot-step {
+  50% { translate: 0 -5px; }
+}
+@keyframes bot-foot {
+  50% { translate: 0 -9px; }
+}
+@keyframes bot-pin {
+  50% { translate: 0 -8px; }
+}
+@keyframes bot-hop {
+  50% { translate: 0 -12px; }
+}
