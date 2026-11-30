@@ -38,6 +38,7 @@ export type ConversationPhase =
   | 'IDLE'
   | 'LISTENING'
   | 'PROCESSING'
+  | 'SPEAKING'
   | 'RESPONDING'
   | 'WAITING_FOR_REPLY'
   | 'CLARIFYING'
@@ -128,6 +129,7 @@ export interface MemoryItem {
   audioCaptionHi: string;
   illustrationKey: 'mango_orchard' | 'wedding' | 'tea_garden' | 'music_vinyl' | 'family_picnic' | 'diwali' | 'temple' | 'custom';
   photoUrl?: string;
+  recordedAudioDataUrl?: string;
   melodyId?: string;
   addedBy: string;
 }

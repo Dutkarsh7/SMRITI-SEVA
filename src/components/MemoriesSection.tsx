@@ -191,8 +191,21 @@ export const MemoriesSection: React.FC<Props> = ({
           </div>
 
           <div className="grid gap-2.5">
+            {selected.recordedAudioDataUrl && (
+              <div className="p-3.5 rounded-2xl border-2 border-[var(--main)] bg-[var(--bg)] space-y-2">
+                <p className="font-bold text-sm flex items-center gap-2">
+                  <Mic className="w-4 h-4 text-[var(--main)]" />
+                  <span>{T('Family Voice Message', 'परिवार का आवाज़ संदेश', 'Family Voice Message')}</span>
+                </p>
+                <audio controls src={selected.recordedAudioDataUrl} className="w-full" />
+              </div>
+            )}
+
             <button onClick={() => askAbout('tell')} className="smriti-pill-btn w-full text-lg">
-              <Volume2 className="w-5 h-5" /> {T('Listen to the story', 'कहानी सुनें', 'Kahani sunein')}
+              <Volume2 className="w-5 h-5" />{' '}
+              {selected.category === 'voice_messages' && !selected.recordedAudioDataUrl
+                ? T('Listen to voice message', 'आवाज़ संदेश सुनें', 'Voice message sunein')
+                : T('Listen to the story', 'कहानी सुनें', 'Kahani sunein')}
             </button>
 
             {selected.melodyId && (

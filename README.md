@@ -10,29 +10,30 @@ Smriti Sahyog is an elderly-first, mobile-first memory, daily routine, and famil
 
 ## Features That Work Without Any API Keys
 
-- **Built-in Browser Voice Companion + Automatic MediaRecorder Fallback**:
-  - **Priority 1:** Tries browser `SpeechRecognition` / `webkitSpeechRecognition` (`en-IN` and `hi-IN`) with `continuous = true`, separate final & interim transcripts, and a 20-second maximum recording window.
+- **Two-Way Hands-Free Voice Companion + Automatic MediaRecorder Fallback**:
+  - Tap **Start Conversation** once to enter continuous two-way conversation mode (`IDLE → LISTENING → PROCESSING → SPEAKING → LISTENING`): Smriti listens, speaks her calm reply aloud, and automatically resumes listening after an echo-guard pause until you say *"Stop listening"*, *"Goodbye"*, or press **End Conversation** / **Pause**.
+  - **Priority 1:** Tries browser `SpeechRecognition` / `webkitSpeechRecognition` (`en-IN` and `hi-IN`) with `continuous = true`, separate final & interim transcripts, automatic utterance settle detection, and a 45-second turn window.
   - **Priority 2–3:** If `SpeechRecognition` fails with `network`, `service-not-allowed`, or is unsupported in your browser, automatically switches to real microphone recording via `MediaRecorder` + `getUserMedia({ audio: true })` (and cleanly releases all mic tracks when stopped).
   - **Priority 4–5:** If an optional backend endpoint (`VITE_STT_ENDPOINT`) is configured, sends audio there securely; otherwise keeps the `<audio>` recording playable for verification, explains the status clearly, and opens the **"Type instead"** text input fallback.
-  - Uses `window.speechSynthesis` for calm, adjustable-speed spoken responses (`Slow` / `Normal`).
-- **Local Lightweight Intent Engine (`src/utils/smritiBrain.ts`)**:
-  - Understands natural commands locally without cloud AI:
-    - *"Hello"* / *"Namaste"*
+  - Uses `window.speechSynthesis` for calm, adjustable-speed spoken responses (`Slow` / `Normal`), automatically choosing Hindi (`hi-IN`) or Indian English (`en-IN`) based on reply language.
+- **Local Contextual Conversational Engine (`src/utils/smritiBrain.ts`)**:
+  - Understands English, Hindi, and Hinglish naturally locally without cloud AI, including contextual follow-ups (*"Hello Smriti"* → *"How are you feeling?"* → *"I am fine"*), reassuring orientation (*"Mujhe yaad nahi aa raha main ghar kaise jaun"*), honest uncertainty without inventing unstored facts (*"Mera beta kab aayega?"*, *"Weather"*), and voice commands:
+    - *"Hello"* / *"Namaste"* / *"How are you?"* / *"What are you doing?"*
+    - *"I am feeling lonely"* / *"I am feeling very happy today"*
     - *"What is today's date?"*
-    - *"Remind me to take medicine"* (creates & saves reminders in `localStorage`)
+    - *"Remind me to take my medicine at 8 PM"* (creates & saves reminders in `localStorage`)
     - *"Show my medicines"*
     - *"Call my family"*
     - *"Tell me a joke"*
     - *"I need help"*
-    - *"Repeat your response"*
-    - *"Stop speaking"*
+    - *"Repeat"* / *"Stop speaking"* / *"Stop listening"* / *"Goodbye"*
     - Voice navigation (*"Open games"*, *"Open memories"*, *"Open my day"*, *"Open settings"*)
   - Structured with an optional adapter hook (`registerOptionalAiAdapter`) if you ever wish to connect a custom AI API later.
-- **Elderly-Care & Accessibility First**:
+- **Elderly-Care, Family Voice Notes & Accessibility First**:
   - Medicine & daily routine reminders stored persistently in `localStorage` (medications are never auto-confirmed unless explicitly marked done).
   - Direct clickable `tel:` telephone links for primary family contacts and emergency `112`.
   - Adjustable text size (`Standard`, `Large`, `Extra Large`), Light/Dark olive themes, High Contrast mode, Reduced Motion, and large touch-friendly pill controls.
-  - Persistent conversation history (`Chats` tab) and **My Memory Box** with family photos, stories, voice prompts, and gentle Web Audio melodies.
+  - Persistent conversation history (`Chats` tab) and **My Memory Box** with family photos, stories, **caregiver-recorded/uploaded family audio voice notes**, voice prompts, and gentle Web Audio melodies.
   - **7 Non-Punitive Memory & Joy Games** (Memory Match, Find the Object, Routine Sequencing, Odd One Out, Familiar Faces, Music & Memories, Story Recall).
   - **Caregiver Workspace & Companion Mode** with QR pairing codes (generated locally via `qrcode-generator`).
 

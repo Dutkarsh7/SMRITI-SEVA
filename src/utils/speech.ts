@@ -184,7 +184,8 @@ export function speakText(
     window.speechSynthesis.resume();
 
     const utterance = new SpeechSynthesisUtterance(text);
-    const targetLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+    const hasDevanagari = /[\u0900-\u097F]/.test(text);
+    const targetLang = hasDevanagari || lang === 'hi' ? 'hi-IN' : 'en-IN';
     utterance.lang = targetLang;
     utterance.rate = rate === 'slow' ? 0.85 : 0.98;
     utterance.pitch = 1.0;
@@ -193,7 +194,7 @@ export function speakText(
     const preferredVoice =
       voices.find((v) => v.lang.replace('_', '-').toLowerCase() === targetLang.toLowerCase()) ||
       voices.find((v) =>
-        lang === 'hi'
+        targetLang === 'hi-IN'
           ? v.lang.toLowerCase().startsWith('hi')
           : v.lang.toLowerCase().startsWith('en')
       );
@@ -215,8 +216,8 @@ export function speakText(
 
     utterance.onend = finish;
     utterance.onerror = finish;
-    // Safety fallback in case browser drops the onend event
-    activeSpeakGuard = window.setTimeout(finish, Math.max(4000, text.length * 110));
+    // Safety fallback in case browser drops the onend event (tuned for slow rate 0.85)
+    activeSpeakGuard = window.setTimeout(finish, Math.max(5000, text.length * 135));
 
     window.speechSynthesis.speak(utterance);
   } catch {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Clock,
@@ -18,6 +18,8 @@ import {
   X,
   Volume2,
   FileText,
+  Mic,
+  Square,
 } from 'lucide-react';
 import {
   AppState,
@@ -35,7 +37,12 @@ import {
 import { FACT_DEFINITIONS } from '../data/demoData';
 import { MemoryIllustration, PersonAvatar, SmritiLogoMark } from './Illustrations';
 import { ConnectAndSaathiView } from './ConnectAndCompanion';
-import { playCaregiverAlertBeep } from '../utils/speech';
+import {
+  isMediaRecorderSupported,
+  pickBestAudioMimeType,
+  playCaregiverAlertBeep,
+  releaseMediaStream,
+} from '../utils/speech';
 import { tr } from '../i18n/translations';
 
 type CaregiverTab = 'overview' | 'routines' | 'memories' | 'facts' | 'trends' | 'device' | 'profile' | 'alerts';
@@ -103,9 +110,29 @@ export const CaregiverDashboard: React.FC<Props> = ({
   const [newMPlace, setNewMPlace] = useState('');
   const [newMStory, setNewMStory] = useState('');
   const [newMPhoto, setNewMPhoto] = useState<string | undefined>(undefined);
+  const [newMAudio, setNewMAudio] = useState<string | undefined>(undefined);
+  const [voiceNoteError, setVoiceNoteError] = useState<string>('');
+  const [recordingVoiceNote, setRecordingVoiceNote] = useState(false);
+  const voiceNoteRecRef = useRef<MediaRecorder | null>(null);
+  const voiceNoteStreamRef = useRef<MediaStream | null>(null);
+  const voiceNoteChunksRef = useRef<Blob[]>([]);
   const [newMVerified, setNewMVerified] = useState(true);
   const [newMConsent, setNewMConsent] = useState(true);
   const [newMVisibility, setNewMVisibility] = useState<'all' | 'family'>('all');
+
+  useEffect(() => {
+    return () => {
+      try {
+        if (voiceNoteRecRef.current && voiceNoteRecRef.current.state !== 'inactive') {
+          voiceNoteRecRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      releaseMediaStream(voiceNoteStreamRef.current);
+      voiceNoteStreamRef.current = null;
+    };
+  }, []);
 
   // Facts draft
   const [factsDraft, setFactsDraft] = useState<PersonalFacts>(state.personalFacts);
@@ -171,6 +198,83 @@ export const CaregiverDashboard: React.FC<Props> = ({
     reader.readAsDataURL(file);
   };
 
+  const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setVoiceNoteError('');
+    if (file.size > 1_500_000) {
+      setVoiceNoteError('Please choose an audio clip under 1.5 MB so it saves reliably in local storage.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setNewMAudio(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const toggleFamilyVoiceRecorder = async () => {
+    setVoiceNoteError('');
+    if (recordingVoiceNote && voiceNoteRecRef.current) {
+      try {
+        voiceNoteRecRef.current.stop();
+      } catch {
+        setRecordingVoiceNote(false);
+        releaseMediaStream(voiceNoteStreamRef.current);
+        voiceNoteStreamRef.current = null;
+      }
+      return;
+    }
+
+    if (!isMediaRecorderSupported()) {
+      setVoiceNoteError('Voice recording is unavailable in this browser. Upload an audio file instead.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceNoteStreamRef.current = stream;
+      voiceNoteChunksRef.current = [];
+      const mimeType = pickBestAudioMimeType();
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      voiceNoteRecRef.current = rec;
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          voiceNoteChunksRef.current.push(ev.data);
+        }
+      };
+
+      rec.onstop = () => {
+        setRecordingVoiceNote(false);
+        releaseMediaStream(stream);
+        voiceNoteStreamRef.current = null;
+        voiceNoteRecRef.current = null;
+        if (!voiceNoteChunksRef.current.length) return;
+        const blob = new Blob(voiceNoteChunksRef.current, { type: rec.mimeType || mimeType || 'audio/webm' });
+        if (blob.size > 1_500_000) {
+          setVoiceNoteError('Recording exceeded 1.5 MB local storage limit. Please record a shorter message.');
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            setNewMAudio(reader.result);
+            setNewMCat('voice_messages');
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      rec.start(250);
+      setRecordingVoiceNote(true);
+    } catch {
+      setVoiceNoteError('Microphone access denied or unavailable. You can still upload an audio file.');
+    }
+  };
+
   const handleCreateMemory = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMTitle.trim() || !newMStory.trim() || !newMConsent) return;
@@ -197,6 +301,7 @@ export const CaregiverDashboard: React.FC<Props> = ({
       audioCaptionHi: `${state.caregiverSettings.caregiverName} द्वारा जोड़ा गया`,
       illustrationKey: newMCat === 'favorite_songs' || newMCat === 'voice_messages' ? 'music_vinyl' : 'family_picnic',
       photoUrl: newMPhoto,
+      recordedAudioDataUrl: newMAudio,
       addedBy: state.caregiverSettings.caregiverName,
     });
     setNewMTitle('');
@@ -205,6 +310,8 @@ export const CaregiverDashboard: React.FC<Props> = ({
     setNewMPlace('');
     setNewMStory('');
     setNewMPhoto(undefined);
+    setNewMAudio(undefined);
+    setVoiceNoteError('');
   };
 
   const activeHelp = state.activeHelp && ['open', 'acknowledged'].includes(state.activeHelp.status) ? state.activeHelp : null;
@@ -578,11 +685,26 @@ export const CaregiverDashboard: React.FC<Props> = ({
                 </label>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <label className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[var(--peach)] font-bold text-sm cursor-pointer">
                     <Upload className="w-4 h-4" />
                     <span>{newMPhoto ? 'Photo Attached ✓' : 'Upload Photo'}</span>
                     <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={toggleFamilyVoiceRecorder}
+                    className={`inline-flex items-center gap-2 px-4 py-2 rounded-full font-bold text-sm cursor-pointer ${
+                      recordingVoiceNote ? 'bg-[var(--danger)] text-white' : 'bg-[var(--peach)]'
+                    }`}
+                  >
+                    {recordingVoiceNote ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    <span>{recordingVoiceNote ? 'Stop Voice Note' : newMAudio ? 'Re-record Voice Note' : 'Record Voice Note'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--soft)] bg-[var(--bg)] font-bold text-sm cursor-pointer">
+                    <Volume2 className="w-4 h-4" />
+                    <span>{newMAudio ? 'Audio Attached ✓' : 'Upload Audio'}</span>
+                    <input type="file" accept="audio/*" onChange={handleAudioUpload} className="hidden" />
                   </label>
                   <select
                     value={newMVisibility}
@@ -598,6 +720,18 @@ export const CaregiverDashboard: React.FC<Props> = ({
                   Save Memory & Sync
                 </button>
               </div>
+              {voiceNoteError && <p className="text-xs font-bold text-[var(--danger)]">{voiceNoteError}</p>}
+              {newMAudio && (
+                <div className="p-3 rounded-2xl border border-[var(--soft)] bg-[var(--bg)] space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span>🎙️ Attached Family Voice Message Preview</span>
+                    <button type="button" onClick={() => setNewMAudio(undefined)} className="underline cursor-pointer">
+                      Remove
+                    </button>
+                  </div>
+                  <audio controls src={newMAudio} className="w-full" />
+                </div>
+              )}
             </form>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -616,6 +750,7 @@ export const CaregiverDashboard: React.FC<Props> = ({
                     </button>
                   </div>
                   <p className="text-sm opacity-80 line-clamp-2">{hi ? m.storyHi : m.story}</p>
+                  {m.recordedAudioDataUrl && <audio controls src={m.recordedAudioDataUrl} className="w-full" />}
                 </div>
               ))}
             </div>

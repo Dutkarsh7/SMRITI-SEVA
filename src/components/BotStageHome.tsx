@@ -58,7 +58,10 @@ interface Props {
   onSelectPerson?: (p: FamiliarPerson) => void;
 }
 
-const MAX_RECORDING_SECONDS = 20;
+const MAX_RECORDING_SECONDS = 45;
+const UTTERANCE_SETTLE_MS = 950;
+const ECHO_GUARD_MS = 350;
+const MAX_HANDS_FREE_EMPTY_RETRIES = 2;
 
 export const BotStageHome: React.FC<Props> = ({
   state,
@@ -81,6 +84,8 @@ export const BotStageHome: React.FC<Props> = ({
   const [scene, setScene] = useState<StageScene>({ id: 'menu' });
   const [botState, setBotState] = useState<BotState>('idle');
   const [convPhase, setConvPhase] = useState<ConversationPhase>('IDLE');
+  const [handsFreeActive, setHandsFreeActive] = useState(false);
+  const [resumedTurnNotice, setResumedTurnNotice] = useState(false);
   const [heardText, setHeardText] = useState<string>('');
   const [finalRecognizedText, setFinalRecognizedText] = useState<string>('');
   const [interimText, setInterimText] = useState<string>('');
@@ -99,6 +104,8 @@ export const BotStageHome: React.FC<Props> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<number | null>(null);
+  const utteranceCommitTimerRef = useRef<number | null>(null);
+  const resumeListenTimerRef = useRef<number | null>(null);
   const recordingStartedAtRef = useRef<number>(0);
   const activeModeRef = useRef<'none' | 'speech_recognition' | 'media_recorder'>('none');
   const voiceSessionIdRef = useRef<number>(0);
@@ -106,6 +113,11 @@ export const BotStageHome: React.FC<Props> = ({
   const erroredSessionRef = useRef<number>(-1);
   const finalTranscriptRef = useRef<string>('');
   const interimTranscriptRef = useRef<string>('');
+  const handsFreeRef = useRef<boolean>(false);
+  const isPausedRef = useRef<boolean>(state.proactive.paused);
+  const mountedRef = useRef<boolean>(true);
+  const consecutiveNoSpeechRef = useRef<number>(0);
+  const lastAssistantIntentRef = useRef<string | undefined>(undefined);
   const lastSpokenRef = useRef<string>(T('Namaste! What shall we do?', 'नमस्ते! आज क्या करें?', 'Namaste! Aaj kya karein?'));
 
   const medicineRoutine = state.routines.find((r) => r.category === 'medication' && r.status !== 'completed');
@@ -113,6 +125,26 @@ export const BotStageHome: React.FC<Props> = ({
   const speechRecSupported = isSpeechRecognitionSupported();
   const mediaRecSupported = isMediaRecorderSupported();
   const speechSynthSupported = isSpeechSynthesisSupported();
+
+  const setHandsFree = (active: boolean) => {
+    handsFreeRef.current = active;
+    setHandsFreeActive(active);
+    if (!active) {
+      consecutiveNoSpeechRef.current = 0;
+      setResumedTurnNotice(false);
+    }
+  };
+
+  const clearHandsFreeTimers = () => {
+    if (utteranceCommitTimerRef.current !== null) {
+      window.clearTimeout(utteranceCommitTimerRef.current);
+      utteranceCommitTimerRef.current = null;
+    }
+    if (resumeListenTimerRef.current !== null) {
+      window.clearTimeout(resumeListenTimerRef.current);
+      resumeListenTimerRef.current = null;
+    }
+  };
 
   const pushDiagnostic = (source: VoiceDiagnosticLog['source'], detail: string) => {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -132,6 +164,7 @@ export const BotStageHome: React.FC<Props> = ({
       voiceSessionIdRef.current += 1;
     }
     stopElapsedTimer();
+    clearHandsFreeTimers();
     activeModeRef.current = 'none';
 
     const activeRec = recognitionRef.current;
@@ -177,7 +210,14 @@ export const BotStageHome: React.FC<Props> = ({
   };
 
   useEffect(() => {
+    isPausedRef.current = state.proactive.paused;
+  }, [state.proactive.paused]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      handsFreeRef.current = false;
       cleanupRecordingResources(true);
       stopSpeaking();
     };
@@ -195,24 +235,77 @@ export const BotStageHome: React.FC<Props> = ({
 
   // Abort stale recording cleanly if the user switches languages mid-session
   useEffect(() => {
-    if (activeModeRef.current !== 'none') {
+    if (activeModeRef.current !== 'none' || handsFreeRef.current) {
+      setHandsFree(false);
       cleanupRecordingResources(true);
       setBotState('idle');
+      setConvPhase('IDLE');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang]);
 
-  const speakBubble = (text: string, stateDuring: BotState = 'speaking') => {
+  const speakBubble = (
+    text: string,
+    stateDuring: BotState = 'speaking',
+    options?: { skipAutoListen?: boolean; onFinished?: () => void }
+  ) => {
     if (!text.trim()) return;
     lastSpokenRef.current = text;
+
+    // Never leave the microphone listening while Smriti speaks (echo guard)
+    if (recognitionRef.current || activeModeRef.current === 'speech_recognition') {
+      cleanupRecordingResources(true);
+    }
+
+    const finishSpeechTurn = () => {
+      options?.onFinished?.();
+      if (!mountedRef.current) return;
+
+      const shouldResumeListening =
+        !options?.skipAutoListen &&
+        handsFreeRef.current &&
+        !isPausedRef.current;
+
+      if (shouldResumeListening) {
+        setResumedTurnNotice(true);
+        setBotState('listening');
+        setConvPhase('LISTENING');
+        pushDiagnostic('SpeechSynthesis', `Finished speaking; resuming mic after ${ECHO_GUARD_MS}ms echo guard`);
+        if (resumeListenTimerRef.current !== null) {
+          window.clearTimeout(resumeListenTimerRef.current);
+        }
+        resumeListenTimerRef.current = window.setTimeout(() => {
+          resumeListenTimerRef.current = null;
+          if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
+            startListeningSession(true);
+          }
+        }, ECHO_GUARD_MS);
+      } else {
+        setBotState((prev) => (prev === 'speaking' || prev === 'reassure' ? 'idle' : prev));
+        setConvPhase((prev) => (prev === 'SPEAKING' ? 'IDLE' : prev));
+      }
+    };
+
     if (!state.proactive.consent.voice || !speechSynthSupported) {
       setBotState('idle');
+      if (handsFreeRef.current && !options?.skipAutoListen) {
+        setHandsFree(false);
+        setConvPhase('IDLE');
+        setVoiceNote(
+          T(
+            'Voice read-aloud is unavailable or turned off in Settings. Showing my reply above — turn on Voice in Settings for hands-free spoken replies.',
+            'बोलकर पढ़ना अभी बंद है। ऊपर उत्तर दिख रहा है — लगातार बातचीत के लिए सेटिंग्स में आवाज़ चालू करें।',
+            'Voice read-aloud abhi off ya unavailable hai. Upar reply dikh raha hai.'
+          )
+        );
+      }
+      options?.onFinished?.();
       return;
     }
+
     setBotState(stateDuring);
-    speakText(text, lang, state.proactive.speed, () => {
-      setBotState((prev) => (prev === 'speaking' || prev === 'reassure' ? 'idle' : prev));
-    });
+    setConvPhase('SPEAKING');
+    speakText(text, lang, state.proactive.speed, finishSpeechTurn);
   };
 
   const getSceneContent = (): { bubble: string; pose: BotPose; phase: ConversationPhase } => {
@@ -344,18 +437,38 @@ export const BotStageHome: React.FC<Props> = ({
 
   const current = getSceneContent();
   const effectivePose = botState === 'listening' ? 'listening' : botState === 'thinking' ? 'idle' : current.pose;
-  const effectiveConv = botState === 'listening' ? 'LISTENING' : botState === 'thinking' ? 'PROCESSING' : convPhase !== 'IDLE' && scene.id === 'menu' ? convPhase : current.phase;
+  const effectiveConv: ConversationPhase = (() => {
+    if (state.proactive.paused) return 'PAUSED';
+    if (botState === 'error') return 'ERROR';
+    if (botState === 'listening') return 'LISTENING';
+    if (botState === 'thinking') return 'PROCESSING';
+    if (botState === 'speaking' || botState === 'reassure') return 'SPEAKING';
+    if (
+      convPhase === 'PAUSED' ||
+      convPhase === 'ERROR' ||
+      convPhase === 'SPEAKING' ||
+      convPhase === 'PROCESSING' ||
+      convPhase === 'LISTENING'
+    ) {
+      return convPhase;
+    }
+    return 'IDLE';
+  })();
 
   const goScene = (next: StageScene, spokenOverride?: string, userChoiceText?: string) => {
     setScene(next);
-    setConvPhase('WAITING_FOR_REPLY');
+    setConvPhase('SPEAKING');
     const dummy = (() => {
       if (next.id === 'answer') return next.result.text;
       if (next.id === 'medDone') return T('Very good. I have noted it.', 'बहुत अच्छा। मैंने लिख लिया।', 'Bahut accha. Note kar liya.');
       if (next.id === 'home') return T('Do not worry. Stand somewhere safe. Show this home card or call family.', 'घबराइए मत। सुरक्षित जगह रुकें। यह होम कार्ड दिखाएँ।', 'Ghabraiye mat. Safe jagah rukein.');
       return spokenOverride || '';
     })();
-    if (dummy) speakBubble(dummy, next.id === 'medCheck' || next.id === 'sos' ? 'reassure' : 'speaking');
+    if (dummy) {
+      speakBubble(dummy, next.id === 'medCheck' || next.id === 'sos' ? 'reassure' : 'speaking');
+    } else {
+      setConvPhase('IDLE');
+    }
     if (userChoiceText && dummy) {
       onLogChat(userChoiceText, dummy);
     }
@@ -369,17 +482,18 @@ export const BotStageHome: React.FC<Props> = ({
     setFinalRecognizedText('');
     setInterimText('');
     setVoiceNote('');
+    setResumedTurnNotice(false);
     setBotState('thinking');
     setConvPhase('PROCESSING');
 
     // Brief yield so the user sees "You said: ..." & Thinking state before reply renders
     await new Promise<void>((resolve) => window.setTimeout(resolve, 140));
 
-    const res = await processUserMessage(clean, state);
+    const res = await processUserMessage(clean, state, lastAssistantIntentRef.current);
+    lastAssistantIntentRef.current = res.id;
 
     if (res.repeat) {
       const toRepeat = lastSpokenRef.current || current.bubble;
-      setConvPhase('WAITING_FOR_REPLY');
       speakBubble(toRepeat, 'speaking');
       if (!state.proactive.consent.voice) {
         setVoiceNote(
@@ -393,12 +507,25 @@ export const BotStageHome: React.FC<Props> = ({
       return;
     }
 
-    if (res.stop) {
-      stopSpeaking();
-      setScene({ id: 'quiet' });
-      setBotState('idle');
-      setConvPhase('PAUSED');
+    if (res.endConversation || res.stop) {
+      setHandsFree(false);
+      cleanupRecordingResources(true);
       onLogChat(clean, res.text);
+      if (res.stop) {
+        stopSpeaking();
+        setScene({ id: 'quiet' });
+        setBotState('idle');
+        setConvPhase('PAUSED');
+        return;
+      }
+      setScene({ id: 'answer', result: res });
+      speakBubble(res.text, 'speaking', {
+        skipAutoListen: true,
+        onFinished: () => {
+          setBotState('idle');
+          setConvPhase('IDLE');
+        },
+      });
       return;
     }
 
@@ -407,26 +534,28 @@ export const BotStageHome: React.FC<Props> = ({
     }
 
     if (res.navigateTab && res.navigateTab !== 'home') {
+      setHandsFree(false);
       onLogChat(clean, res.text);
-      speakBubble(res.text, 'speaking');
+      speakBubble(res.text, 'speaking', { skipAutoListen: true });
       onNavigate(res.navigateTab);
       return;
     }
 
     if (res.openStageScene === 'call') {
       setScene({ id: 'call' });
-      setConvPhase('WAITING_FOR_REPLY');
       onLogChat(clean, res.text);
       speakBubble(res.text, 'speaking');
       return;
     }
 
     setScene({ id: 'answer', result: res });
-    setConvPhase(res.convState);
     onLogChat(clean, res.text);
-    speakBubble(res.text, res.pose === 'reassure' ? 'reassure' : 'speaking');
+    speakBubble(res.text, res.pose === 'reassure' ? 'reassure' : 'speaking', {
+      skipAutoListen: Boolean(res.emergency),
+    });
 
     if (res.emergency) {
+      setHandsFree(false);
       onOpenSos();
     }
   };
@@ -681,22 +810,24 @@ export const BotStageHome: React.FC<Props> = ({
 
   const finalMimeLabel = (mime: string) => mime || 'browser-default';
 
-  const handleMicToggle = () => {
-    stopSpeaking();
+  const startListeningSession = (isAutoContinue = false) => {
+    if (!mountedRef.current || isPausedRef.current) return;
 
-    if (recording) {
-      stopActiveRecordingManually();
-      return;
+    if (!isAutoContinue) {
+      stopSpeaking();
     }
 
-    // Clear previous session state cleanly before starting a fresh session
+    // Clear previous session state cleanly before starting a fresh listening turn
     cleanupRecordingResources(true);
     setRecordedAudio(null);
-    setVoiceNote('');
+    if (!isAutoContinue) {
+      setVoiceNote('');
+    }
     const sessionId = voiceSessionIdRef.current;
 
     const SpeechRec = getSpeechRecognitionCtor();
     if (!SpeechRec) {
+      setHandsFree(false);
       pushDiagnostic('SpeechRecognition', 'API not supported in this browser; switching to MediaRecorder');
       void startMediaRecorderFallback(sessionId, 'unsupported');
       return;
@@ -714,18 +845,35 @@ export const BotStageHome: React.FC<Props> = ({
       rec.interimResults = true;
       rec.maxAlternatives = 1;
 
+      const commitRecognizedTurn = () => {
+        if (sessionId !== voiceSessionIdRef.current || processedSessionRef.current === sessionId) return;
+        const captured = finalTranscriptRef.current.trim();
+        if (!captured) return;
+        processedSessionRef.current = sessionId;
+        consecutiveNoSpeechRef.current = 0;
+        pushDiagnostic('SpeechRecognition', `Utterance settled hands-free: "${captured}"`);
+        cleanupRecordingResources(false);
+        void handleVoiceQuery(captured);
+      };
+
       rec.onstart = () => {
         if (sessionId !== voiceSessionIdRef.current || activeModeRef.current !== 'speech_recognition') return;
         setRecording(true);
         setRecordingMode('speech_recognition');
         setBotState('listening');
         setConvPhase('LISTENING');
-        setVoiceNote('');
+        if (!isAutoContinue) {
+          setVoiceNote('');
+        }
         setFinalRecognizedText('');
         setInterimText('');
-        pushDiagnostic('SpeechRecognition', `Started (${targetLang}, continuous=true)`);
+        pushDiagnostic('SpeechRecognition', `Started (${targetLang}, continuous=true, handsFree=${handsFreeRef.current})`);
         startMaxDurationTimer(sessionId, () => {
-          pushDiagnostic('SpeechRecognition', `Reached ${MAX_RECORDING_SECONDS}s max duration; stopping`);
+          pushDiagnostic('SpeechRecognition', `Reached ${MAX_RECORDING_SECONDS}s max duration; settling`);
+          if (finalTranscriptRef.current.trim()) {
+            commitRecognizedTurn();
+            return;
+          }
           try {
             recognitionRef.current?.stop();
           } catch {
@@ -753,8 +901,23 @@ export const BotStageHome: React.FC<Props> = ({
         interimTranscriptRef.current = nextInterim;
         setFinalRecognizedText(nextFinal);
         setInterimText(nextInterim);
-        if (nextFinal) {
+        setResumedTurnNotice(false);
+
+        if (utteranceCommitTimerRef.current !== null) {
+          window.clearTimeout(utteranceCommitTimerRef.current);
+          utteranceCommitTimerRef.current = null;
+        }
+
+        if (nextFinal.trim()) {
+          consecutiveNoSpeechRef.current = 0;
           pushDiagnostic('SpeechRecognition', `Final segment captured (${nextFinal.length} chars)`);
+          // Automatically process sentence once the elder finishes speaking (without repeating mic click)
+          if (!nextInterim.trim() && handsFreeRef.current) {
+            utteranceCommitTimerRef.current = window.setTimeout(() => {
+              utteranceCommitTimerRef.current = null;
+              commitRecognizedTurn();
+            }, UTTERANCE_SETTLE_MS);
+          }
         }
       };
 
@@ -766,7 +929,7 @@ export const BotStageHome: React.FC<Props> = ({
           return;
         }
 
-        // If we already captured valid final speech before the error, preserve and use it!
+        // Preserve any captured final speech before reporting an error
         const preservedFinal = finalTranscriptRef.current.trim();
         if (preservedFinal && processedSessionRef.current !== sessionId) {
           processedSessionRef.current = sessionId;
@@ -775,14 +938,15 @@ export const BotStageHome: React.FC<Props> = ({
           return;
         }
 
-        // Priority 2: On network or unavailable speech service, switch seamlessly to real MediaRecorder fallback!
+        // Priority 2: On network or unavailable speech service, switch cleanly to real MediaRecorder fallback
         if (
           event.error === 'network' ||
           event.error === 'service-not-allowed' ||
           event.error === 'language-not-supported'
         ) {
-          // Detach failing SpeechRecognition without incrementing sessionId so fallback keeps this session
+          setHandsFree(false);
           stopElapsedTimer();
+          clearHandsFreeTimers();
           rec.onstart = null;
           rec.onresult = null;
           rec.onerror = null;
@@ -798,6 +962,35 @@ export const BotStageHome: React.FC<Props> = ({
           return;
         }
 
+        // Prevent infinite loop when silent in hands-free mode: allow max 2 gentle retries, then ask calmly
+        if (event.error === 'no-speech' && handsFreeRef.current && !isPausedRef.current) {
+          erroredSessionRef.current = sessionId;
+          cleanupRecordingResources(false);
+          consecutiveNoSpeechRef.current += 1;
+          if (consecutiveNoSpeechRef.current <= MAX_HANDS_FREE_EMPTY_RETRIES) {
+            pushDiagnostic('SpeechRecognition', `Hands-free no-speech retry ${consecutiveNoSpeechRef.current}/${MAX_HANDS_FREE_EMPTY_RETRIES}`);
+            resumeListenTimerRef.current = window.setTimeout(() => {
+              resumeListenTimerRef.current = null;
+              if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
+                startListeningSession(true);
+              }
+            }, 350);
+            return;
+          }
+          setHandsFree(false);
+          setBotState('reassure');
+          setConvPhase('IDLE');
+          setVoiceNote(
+            T(
+              'Are you still there? Tap Start Conversation whenever you want to talk again.',
+              'क्या आप वहीं हैं? जब भी फिर बात करने का मन करे "बातचीत शुरू करें" दबाएँ।',
+              'Kya aap wahin hain? Jab bhi baat karni ho "Start Conversation" dabayein.'
+            )
+          );
+          return;
+        }
+
+        setHandsFree(false);
         erroredSessionRef.current = sessionId;
         cleanupRecordingResources(false);
         setBotState('error');
@@ -824,7 +1017,7 @@ export const BotStageHome: React.FC<Props> = ({
         } else if (event.error === 'no-speech') {
           setVoiceNote(
             T(
-              'No speech was heard. Tap Speak / Record again and speak clearly, or type below.',
+              'No speech was heard. Tap Start Conversation again and speak clearly, or type below.',
               'कोई आवाज़ सुनाई नहीं दी। कृपया फिर से बोलें या नीचे लिखें।',
               'Koi aawaz sunai nahi di. Phir se bolein ya neeche type karein.'
             )
@@ -844,6 +1037,7 @@ export const BotStageHome: React.FC<Props> = ({
       rec.onend = () => {
         if (sessionId !== voiceSessionIdRef.current || activeModeRef.current !== 'speech_recognition') return;
         stopElapsedTimer();
+        clearHandsFreeTimers();
         recognitionRef.current = null;
         activeModeRef.current = 'none';
         setRecording(false);
@@ -860,30 +1054,94 @@ export const BotStageHome: React.FC<Props> = ({
         setInterimText('');
         setFinalRecognizedText('');
 
-        // Do NOT mistake unfinalized interim noise for final transcripts, and NEVER process empty transcripts
         if (finalText) {
           processedSessionRef.current = sessionId;
+          consecutiveNoSpeechRef.current = 0;
           pushDiagnostic('SpeechRecognition', `Ended with final transcript: "${finalText}"`);
           void handleVoiceQuery(finalText);
-        } else {
-          pushDiagnostic('SpeechRecognition', 'Ended with empty final transcript (ignored)');
-          setBotState('error');
-          setConvPhase('ERROR');
+          return;
+        }
+
+        if (handsFreeRef.current && !isPausedRef.current) {
+          consecutiveNoSpeechRef.current += 1;
+          if (consecutiveNoSpeechRef.current <= MAX_HANDS_FREE_EMPTY_RETRIES) {
+            pushDiagnostic('SpeechRecognition', `Ended silently; hands-free retry ${consecutiveNoSpeechRef.current}/${MAX_HANDS_FREE_EMPTY_RETRIES}`);
+            resumeListenTimerRef.current = window.setTimeout(() => {
+              resumeListenTimerRef.current = null;
+              if (handsFreeRef.current && !isPausedRef.current && mountedRef.current) {
+                startListeningSession(true);
+              }
+            }, 350);
+            return;
+          }
+          setHandsFree(false);
+          setBotState('reassure');
+          setConvPhase('IDLE');
           setVoiceNote(
             T(
-              'No speech was recognized. Please tap Speak / Record, speak clearly before pressing Stop, or type below.',
-              'कोई स्पष्ट वाक्य सुनाई नहीं दिया। कृपया फिर से बोलें या नीचे लिखकर पूछें।',
-              'Koi clear speech recognize nahi hui. Phir se bolein ya neeche type karein.'
+              'Are you still there? Tap Start Conversation whenever you are ready to talk again.',
+              'क्या आप वहीं हैं? जब भी फिर बात करनी हो "बातचीत शुरू करें" दबाएँ।',
+              'Kya aap wahin hain? Jab bhi baat karni ho "Start Conversation" dabayein.'
             )
           );
+          return;
         }
+
+        pushDiagnostic('SpeechRecognition', 'Ended with empty final transcript (ignored)');
+        setBotState('error');
+        setConvPhase('ERROR');
+        setVoiceNote(
+          T(
+            'No speech was recognized. Please tap Start Conversation, speak clearly, or type below.',
+            'कोई स्पष्ट वाक्य सुनाई नहीं दिया। कृपया फिर से बोलें या नीचे लिखकर पूछें।',
+            'Koi clear speech recognize nahi hui. Phir se bolein ya neeche type karein.'
+          )
+        );
       };
 
       rec.start();
     } catch {
+      setHandsFree(false);
       pushDiagnostic('SpeechRecognition', 'start() threw synchronously; switching to MediaRecorder');
       void startMediaRecorderFallback(sessionId, 'start_failed');
     }
+  };
+
+  const handleMicToggle = () => {
+    // If hands-free conversation or recording is active, tapping the main toggle cleanly ends conversation
+    if (handsFreeRef.current || recording) {
+      const capturedWhileListening = finalTranscriptRef.current.trim();
+      setHandsFree(false);
+      stopSpeaking();
+      if (activeModeRef.current === 'media_recorder') {
+        stopActiveRecordingManually();
+        return;
+      }
+      if (capturedWhileListening && activeModeRef.current === 'speech_recognition') {
+        processedSessionRef.current = voiceSessionIdRef.current;
+        cleanupRecordingResources(true);
+        void handleVoiceQuery(capturedWhileListening);
+        return;
+      }
+      cleanupRecordingResources(true);
+      setBotState('idle');
+      setConvPhase('IDLE');
+      setVoiceNote(
+        T(
+          'Conversation ended. Tap Start Conversation whenever you want to talk again.',
+          'बातचीत समाप्त हुई। फिर बात करने के लिए "बातचीत शुरू करें" दबाएँ।',
+          'Conversation ended. Phir baat karne ke liye "Start Conversation" dabayein.'
+        )
+      );
+      return;
+    }
+
+    if (state.proactive.paused) {
+      onTogglePause();
+    }
+    consecutiveNoSpeechRef.current = 0;
+    setHandsFree(true);
+    startListeningSession(false);
   };
 
   const contactForRole = (roleKey: 'daughter' | 'son' | 'other') =>
@@ -904,12 +1162,16 @@ export const BotStageHome: React.FC<Props> = ({
 
   const moodLabel = () => {
     if (!state.saathiDevice.connected && state.role === 'companion') return T('Not connected', 'कनेक्शन नहीं', 'Connection nahi');
-    if (botState === 'listening') return T('Listening…', 'सुन रही हूँ…', 'Sun rahi hoon…');
-    if (botState === 'thinking') return T('Thinking…', 'सोच रही हूँ…', 'Soch rahi hoon…');
-    if (botState === 'speaking') return T('Speaking…', 'बोल रही हूँ…', 'Bol rahi hoon…');
+    if (state.proactive.paused || effectiveConv === 'PAUSED') return T('Conversation paused', 'बातचीत रुकी है', 'Conversation paused');
+    if (effectiveConv === 'ERROR') return T('Microphone unavailable', 'माइक्रोफ़ोन उपलब्ध नहीं', 'Microphone unavailable');
+    if (effectiveConv === 'LISTENING') {
+      return resumedTurnNotice
+        ? T('Listening again…', 'फिर से सुन रही हूँ…', 'Phir se sun rahi hoon…')
+        : T('Listening… Speak now', 'सुन रही हूँ… अब बोलें', 'Sun rahi hoon… ab bolein');
+    }
+    if (effectiveConv === 'PROCESSING') return T('Thinking…', 'सोच रही हूँ…', 'Soch rahi hoon…');
+    if (effectiveConv === 'SPEAKING') return T('Smriti is speaking…', 'स्मृति बोल रही है…', 'Smriti bol rahi hai…');
     if (botState === 'reassure') return T('I am with you', 'मैं आपके साथ हूँ', 'Main aapke saath hoon');
-    if (botState === 'error') return T('Please try again', 'फिर से कोशिश करें', 'Phir se try karein');
-    if (state.proactive.paused) return T('Check-ins paused', 'हाल-चाल रुके हैं', 'Check-ins paused');
     return T('Ready', 'तैयार', 'Ready');
   };
 
@@ -949,13 +1211,20 @@ export const BotStageHome: React.FC<Props> = ({
           ariaLabel="Smriti companion — tap for main menu"
         />
 
-        <div className="flex flex-col items-center gap-1">
+        <div className="flex flex-col items-center gap-1.5">
           <p className="font-extrabold text-base" role="status">
             {moodLabel()}
           </p>
-          <span className="inline-block text-xs font-bold tracking-wider px-3 py-0.5 rounded-full border border-[var(--soft)] bg-[var(--card)]">
-            {effectiveConv.replace(/_/g, ' ')}
-          </span>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="inline-block text-xs font-bold tracking-wider px-3 py-0.5 rounded-full border border-[var(--soft)] bg-[var(--card)]">
+              {effectiveConv.replace(/_/g, ' ')}
+            </span>
+            {handsFreeActive && (
+              <span className="inline-flex items-center gap-1 text-xs font-extrabold px-3 py-0.5 rounded-full bg-[#2f6b32] text-white">
+                🟢 {T('Hands-free conversation ON', 'हैंड्स-फ़्री बातचीत चालू है', 'Hands-free conversation ON')}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Speech Bubble */}
@@ -977,49 +1246,54 @@ export const BotStageHome: React.FC<Props> = ({
           </p>
         )}
 
-        {/* Record Button */}
+        {/* Primary Hands-Free Conversation Button */}
         <button
           type="button"
           onClick={handleMicToggle}
-          aria-pressed={recording}
+          aria-pressed={handsFreeActive || recording}
           className={`w-full min-h-[62px] rounded-full border-3 font-extrabold text-xl flex items-center justify-center gap-2 transition cursor-pointer ${
-            recording
+            handsFreeActive || recording
               ? 'bg-[var(--danger)] border-[var(--danger)] text-white'
               : 'bg-[var(--main)] border-[var(--main)] text-[var(--onmain)]'
           }`}
         >
           {!speechRecSupported && !mediaRecSupported && !recording ? <MicOff className="w-5 h-5" /> : null}
           <span>
-            {recording
-              ? `■ ${T('Stop recording', 'रोकें', 'Recording rokein')} (${elapsedSeconds}s / ${MAX_RECORDING_SECONDS}s)`
-              : `🎤 ${T('Speak / Record', 'बोलें / रिकॉर्ड करें', 'Bolein / Record')}`}
+            {recordingMode === 'media_recorder'
+              ? `■ ${T('Stop Recording', 'रिकॉर्डिंग रोकें', 'Recording rokein')} (${elapsedSeconds}s / ${MAX_RECORDING_SECONDS}s)`
+              : handsFreeActive || recording
+                ? `■ ${T('End Conversation', 'बातचीत बंद करें', 'Baat Band Karein')}${recording ? ` (${elapsedSeconds}s)` : ''}`
+                : `🎤 ${T('Start Conversation', 'बातचीत शुरू करें', 'Start Conversation')}`}
           </span>
         </button>
 
-        {recording && (
+        {(handsFreeActive || recording) && (
           <p className="text-xs font-bold opacity-80" aria-live="polite">
             {recordingMode === 'media_recorder'
               ? T(
-                  'Recording via microphone fallback (MediaRecorder active)',
-                  'माइक्रोफ़ोन रिकॉर्डर सक्रिय है — बोलना पूरा होने पर "रोकें" दबाएँ',
+                  'Recording via microphone fallback (MediaRecorder active) — tap Stop Recording when finished',
+                  'माइक्रोफ़ोन रिकॉर्डर सक्रिय है — बोलना पूरा होने पर "रिकॉर्डिंग रोकें" दबाएँ',
                   'Mic fallback recorder active — bolkar "Recording rokein" dabayein'
                 )
-              : T(
-                  'Listening via browser SpeechRecognition — tap Stop recording when finished',
-                  'सुन रही हूँ — बोलना पूरा होने पर "रोकें" दबाएँ',
-                  'Listening — bolkar "Recording rokein" dabayein'
-                )}
+              : effectiveConv === 'SPEAKING'
+                ? T(
+                    'Smriti is speaking aloud — I will start listening automatically when finished',
+                    'स्मृति बोल रही है — बात पूरी होते ही मैं फिर अपने-आप सुनूँगी',
+                    'Smriti bol rahi hai — jawab ke baad apne-aap phir sunegi'
+                  )
+                : T(
+                    'Two-way hands-free conversation active — speak naturally, or say "Goodbye" / "Stop listening" to end',
+                    'लगातार बातचीत चालू है — आराम से बोलें, या बंद करने के लिए "बंद करो" / "अलविदा" कहें',
+                    'Hands-free conversation ON hai — aaram se bolein, ya "Goodbye" / "Stop listening" bolein'
+                  )}
           </p>
         )}
 
-        {/* 3-Button Control Row: Repeat / Stop / Pause */}
+        {/* 3-Button Control Row: Repeat Response / Stop Speaking / Pause */}
         <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
             onClick={() => {
-              if (recording) {
-                cleanupRecordingResources(true);
-              }
               const toRepeat = lastSpokenRef.current || current.bubble;
               speakBubble(toRepeat, 'speaking');
               if (!state.proactive.consent.voice) {
@@ -1034,11 +1308,22 @@ export const BotStageHome: React.FC<Props> = ({
             }}
             className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
           >
-            🔁 {T('Repeat', 'दोहराएँ', 'Repeat')}
+            🔁 {T('Repeat Response', 'फिर से सुनें', 'Repeat')}
           </button>
           <button
             type="button"
             onClick={() => {
+              if (effectiveConv === 'SPEAKING') {
+                stopSpeaking();
+                if (handsFreeRef.current && !isPausedRef.current) {
+                  startListeningSession(true);
+                } else {
+                  setBotState('idle');
+                  setConvPhase('IDLE');
+                }
+                return;
+              }
+              setHandsFree(false);
               cleanupRecordingResources(true);
               stopSpeaking();
               setBotState('idle');
@@ -1047,12 +1332,15 @@ export const BotStageHome: React.FC<Props> = ({
             }}
             className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
           >
-            ⏹ {T('Stop', 'रोकें', 'Stop')}
+            {effectiveConv === 'SPEAKING'
+              ? `🤫 ${T('Stop Speaking', 'बोलना रोकें', 'Stop Speaking')}`
+              : `⏹ ${T('Stop', 'रोकें', 'Stop')}`}
           </button>
           <button
             type="button"
             onClick={() => {
               if (!state.proactive.paused) {
+                setHandsFree(false);
                 cleanupRecordingResources(true);
                 stopSpeaking();
                 setBotState('idle');
@@ -1069,6 +1357,21 @@ export const BotStageHome: React.FC<Props> = ({
               : `⏸ ${T('Pause', 'विराम', 'Pause')}`}
           </button>
         </div>
+
+        {!state.proactive.consent.voice && (
+          <div className="smriti-card p-3 flex flex-wrap items-center justify-between gap-2 text-left text-xs">
+            <span className="font-bold">
+              🔇 {T('Voice read-aloud is muted. Enable it so Smriti speaks aloud.', 'स्मृति की आवाज़ बंद है। बोलकर जवाब सुनने के लिए चालू करें।', 'Voice read-aloud off hai.')}
+            </span>
+            <button
+              type="button"
+              onClick={() => onSetConsent(true)}
+              className="px-3 py-1.5 rounded-full bg-[var(--main)] text-[var(--onmain)] font-bold cursor-pointer"
+            >
+              🔊 {T('Enable Voice', 'आवाज़ चालू करें', 'Voice ON karein')}
+            </button>
+          </div>
+        )}
 
         {voiceNote && (
           <p className="text-sm font-semibold bg-[var(--peach)] px-4 py-2.5 rounded-2xl border border-[var(--soft)] text-left" role="status">
