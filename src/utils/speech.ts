@@ -63,6 +63,7 @@ if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
 }
 
 let activeSpeakGuard: number | null = null;
+let activeSpeakSession = 0;
 
 export function speakText(
   text: string,
@@ -74,6 +75,8 @@ export function speakText(
     onEnd?.();
     return;
   }
+
+  const session = ++activeSpeakSession;
 
   try {
     if (activeSpeakGuard) {
@@ -105,7 +108,7 @@ export function speakText(
 
     let finished = false;
     const finish = () => {
-      if (finished) return;
+      if (finished || session !== activeSpeakSession) return;
       finished = true;
       if (activeSpeakGuard) {
         window.clearTimeout(activeSpeakGuard);
@@ -121,11 +124,14 @@ export function speakText(
 
     window.speechSynthesis.speak(utterance);
   } catch {
-    onEnd?.();
+    if (session === activeSpeakSession) {
+      onEnd?.();
+    }
   }
 }
 
 export function stopSpeaking(): void {
+  activeSpeakSession++;
   if (activeSpeakGuard) {
     window.clearTimeout(activeSpeakGuard);
     activeSpeakGuard = null;

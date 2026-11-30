@@ -74,6 +74,7 @@ export const BotStageHome: React.FC<Props> = ({
   const [botState, setBotState] = useState<BotState>('idle');
   const [convPhase, setConvPhase] = useState<ConversationPhase>('IDLE');
   const [heardText, setHeardText] = useState<string>('');
+  const [finalRecognizedText, setFinalRecognizedText] = useState<string>('');
   const [interimText, setInterimText] = useState<string>('');
   const [recording, setRecording] = useState(false);
   const [voiceNote, setVoiceNote] = useState<string>('');
@@ -82,24 +83,56 @@ export const BotStageHome: React.FC<Props> = ({
   const [copiedMsg, setCopiedMsg] = useState('');
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const recognitionSessionIdRef = useRef<number>(0);
+  const processedSessionRef = useRef<number>(-1);
+  const erroredSessionRef = useRef<number>(-1);
+  const finalTranscriptRef = useRef<string>('');
+  const interimTranscriptRef = useRef<string>('');
   const lastSpokenRef = useRef<string>(T('Namaste! What shall we do?', 'नमस्ते! आज क्या करें?', 'Namaste! Aaj kya karein?'));
-  const transcriptRef = useRef<string>('');
 
   const medicineRoutine = state.routines.find((r) => r.category === 'medication' && r.status !== 'completed');
   const anyMedDoneToday = state.routines.some((r) => r.category === 'medication' && r.status === 'completed');
   const speechRecSupported = isSpeechRecognitionSupported();
   const speechSynthSupported = isSpeechSynthesisSupported();
 
-  useEffect(() => {
-    return () => {
+  const abortActiveRecognition = () => {
+    recognitionSessionIdRef.current += 1;
+    const activeRec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (activeRec) {
+      activeRec.onstart = null;
+      activeRec.onresult = null;
+      activeRec.onerror = null;
+      activeRec.onend = null;
       try {
-        recognitionRef.current?.abort();
+        activeRec.abort();
       } catch {
         // ignore
       }
+    }
+    finalTranscriptRef.current = '';
+    interimTranscriptRef.current = '';
+    setRecording(false);
+    setInterimText('');
+    setFinalRecognizedText('');
+  };
+
+  useEffect(() => {
+    return () => {
+      abortActiveRecognition();
       stopSpeaking();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Abort stale recognition cleanly if the user switches languages mid-session
+  useEffect(() => {
+    if (recognitionRef.current) {
+      abortActiveRecognition();
+      setBotState('idle');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang]);
 
   const speakBubble = (text: string, stateDuring: BotState = 'speaking') => {
     if (!text.trim()) return;
@@ -110,7 +143,7 @@ export const BotStageHome: React.FC<Props> = ({
     }
     setBotState(stateDuring);
     speakText(text, lang, state.proactive.speed, () => {
-      setBotState('idle');
+      setBotState((prev) => (prev === 'speaking' || prev === 'reassure' ? 'idle' : prev));
     });
   };
 
@@ -263,16 +296,32 @@ export const BotStageHome: React.FC<Props> = ({
   const handleVoiceQuery = async (text: string) => {
     const clean = text.trim();
     if (!clean) return;
+    // Display recognized speech visibly BEFORE generating the response
     setHeardText(clean);
+    setFinalRecognizedText('');
     setInterimText('');
     setVoiceNote('');
     setBotState('thinking');
+    setConvPhase('PROCESSING');
+
+    // Brief yield so the user sees "You said: ..." & Thinking state before reply renders
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 140));
 
     const res = await processUserMessage(clean, state);
 
     if (res.repeat) {
       const toRepeat = lastSpokenRef.current || current.bubble;
+      setConvPhase('WAITING_FOR_REPLY');
       speakBubble(toRepeat, 'speaking');
+      if (!state.proactive.consent.voice) {
+        setVoiceNote(
+          T(
+            'Voice read-aloud is turned off in Settings — showing last response above.',
+            'सेटिंग्स में बोलकर पढ़ना बंद है — अंतिम उत्तर ऊपर दिख रहा है।',
+            'Voice read-aloud Settings mein off hai — last response upar dikh raha hai.'
+          )
+        );
+      }
       return;
     }
 
@@ -298,12 +347,14 @@ export const BotStageHome: React.FC<Props> = ({
 
     if (res.openStageScene === 'call') {
       setScene({ id: 'call' });
+      setConvPhase('WAITING_FOR_REPLY');
       onLogChat(clean, res.text);
       speakBubble(res.text, 'speaking');
       return;
     }
 
     setScene({ id: 'answer', result: res });
+    setConvPhase(res.convState);
     onLogChat(clean, res.text);
     speakBubble(res.text, res.pose === 'reassure' ? 'reassure' : 'speaking');
 
@@ -319,7 +370,8 @@ export const BotStageHome: React.FC<Props> = ({
       try {
         recognitionRef.current?.stop();
       } catch {
-        // ignore
+        abortActiveRecognition();
+        setBotState('idle');
       }
       setRecording(false);
       return;
@@ -339,51 +391,112 @@ export const BotStageHome: React.FC<Props> = ({
       return;
     }
 
+    // Invalidate any lingering older recognition instance before starting a new one
+    abortActiveRecognition();
+    const sessionId = ++recognitionSessionIdRef.current;
+
     try {
       const rec = new SpeechRec();
       recognitionRef.current = rec;
-      transcriptRef.current = '';
+      finalTranscriptRef.current = '';
+      interimTranscriptRef.current = '';
       rec.lang = lang === 'hi' ? 'hi-IN' : 'en-IN';
       rec.continuous = false;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
 
       rec.onstart = () => {
+        if (sessionId !== recognitionSessionIdRef.current) return;
         setRecording(true);
         setBotState('listening');
+        setConvPhase('LISTENING');
         setVoiceNote('');
+        setFinalRecognizedText('');
         setInterimText('');
       };
 
       rec.onresult = (event) => {
-        let combined = '';
-        for (let i = 0; i < event.results.length; i++) {
-          combined += event.results[i][0].transcript;
+        if (sessionId !== recognitionSessionIdRef.current) return;
+        let nextFinal = finalTranscriptRef.current;
+        let nextInterim = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const textPiece = result[0]?.transcript || '';
+          if (result.isFinal) {
+            nextFinal = `${nextFinal} ${textPiece}`.trim();
+          } else {
+            nextInterim = `${nextInterim} ${textPiece}`.trim();
+          }
         }
-        const trimmed = combined.trim();
-        transcriptRef.current = trimmed;
-        setInterimText(trimmed);
+
+        finalTranscriptRef.current = nextFinal;
+        interimTranscriptRef.current = nextInterim;
+        setFinalRecognizedText(nextFinal);
+        setInterimText(nextInterim);
+
+        // Immediately reflect finalized speech and process once without waiting for duplicate onend
+        if (nextFinal && !nextInterim && processedSessionRef.current !== sessionId) {
+          processedSessionRef.current = sessionId;
+          setHeardText(nextFinal);
+          setRecording(false);
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+          handleVoiceQuery(nextFinal);
+        }
       };
 
       rec.onerror = (event) => {
+        if (sessionId !== recognitionSessionIdRef.current) return;
+        erroredSessionRef.current = sessionId;
         setRecording(false);
         setInterimText('');
+        setFinalRecognizedText('');
+
+        if (event.error === 'aborted') {
+          setBotState('idle');
+          return;
+        }
+
         setBotState('error');
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setConvPhase('ERROR');
+
+        if (event.error === 'no-speech') {
+          setVoiceNote(
+            T(
+              'No speech was heard. Tap Speak / Record again and speak clearly, or type below.',
+              'कोई आवाज़ सुनाई नहीं दी। कृपया फिर से बोलें या नीचे लिखें।',
+              'Koi aawaz sunai nahi di. Phir se bolein ya neeche type karein.'
+            )
+          );
+        } else if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
           setTypeOpen(true);
           setVoiceNote(
             T(
-              'Microphone permission was denied. Allow microphone access in browser settings or type your message below.',
+              'Microphone access was denied. Allow microphone permission in your browser settings or type below.',
               'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें या नीचे लिखकर पूछें।',
               'Microphone permission denied hai. Browser settings mein mic allow karein ya neeche type karein.'
             )
           );
-        } else if (event.error === 'no-speech') {
+        } else if (event.error === 'audio-capture') {
+          setTypeOpen(true);
           setVoiceNote(
             T(
-              'No speech was detected. Please tap Speak / Record and speak clearly, or type below.',
-              'कोई आवाज़ सुनाई नहीं दी। कृपया फिर से बोलें या नीचे लिखें।',
-              'Koi aawaz sunai nahi di. Phir se bolein ya neeche type karein.'
+              'No working microphone was detected. Check your microphone connection or type your message below.',
+              'कोई सक्रिय माइक्रोफ़ोन नहीं मिला। कृपया माइक जांचें या नीचे लिखकर बात करें।',
+              'Microphone detect nahi hua. Mic check karein ya neeche type karein.'
+            )
+          );
+        } else if (event.error === 'network') {
+          setTypeOpen(true);
+          setVoiceNote(
+            T(
+              'Browser speech recognition needs an internet connection. Check your network or type below — typing works offline!',
+              'ब्राउज़र की आवाज़ पहचान के लिए इंटरनेट आवश्यक है। नेटवर्क जांचें या नीचे टाइप करें — लिखकर बात करना ऑफ़लाइन भी चलता है!',
+              'Browser voice service ko internet chahiye. Network check karein ya neeche type karein!'
             )
           );
         } else {
@@ -399,20 +512,33 @@ export const BotStageHome: React.FC<Props> = ({
       };
 
       rec.onend = () => {
+        if (sessionId !== recognitionSessionIdRef.current) return;
+        recognitionRef.current = null;
         setRecording(false);
-        const finalTranscript = transcriptRef.current.trim();
-        transcriptRef.current = '';
+
+        if (processedSessionRef.current === sessionId || erroredSessionRef.current === sessionId) {
+          return;
+        }
+
+        const combinedTranscript = `${finalTranscriptRef.current} ${interimTranscriptRef.current}`.trim();
+        finalTranscriptRef.current = '';
+        interimTranscriptRef.current = '';
         setInterimText('');
-        if (finalTranscript) {
-          handleVoiceQuery(finalTranscript);
+        setFinalRecognizedText('');
+
+        if (combinedTranscript) {
+          processedSessionRef.current = sessionId;
+          setHeardText(combinedTranscript);
+          handleVoiceQuery(combinedTranscript);
         } else {
           setBotState((prev) => (prev === 'listening' ? 'idle' : prev));
+          setConvPhase((prev) => (prev === 'LISTENING' ? 'IDLE' : prev));
         }
       };
 
       rec.start();
     } catch {
-      setRecording(false);
+      abortActiveRecognition();
       setBotState('error');
       setTypeOpen(true);
       setVoiceNote(
@@ -502,13 +628,15 @@ export const BotStageHome: React.FC<Props> = ({
           {current.bubble}
         </div>
 
-        {/* Live Recognized Interim Speech OR Last Recognized Utterance */}
-        {interimText && (
+        {/* Live Recognized Speech (Final + Interim) OR Last Recognized Utterance */}
+        {(finalRecognizedText || interimText) && (
           <p className="text-sm font-bold px-4 py-2 rounded-2xl bg-[var(--peach)] border border-[var(--soft)]" aria-live="polite">
-            🎙️ {T('Hearing:', 'सुना:', 'Sun rahi hoon:')} “{interimText}”
+            🎙️ {T('Hearing:', 'सुना:', 'Sun rahi hoon:')}{' '}
+            <span>{finalRecognizedText}</span>
+            {interimText ? <span className="opacity-70"> {interimText}</span> : null}
           </p>
         )}
-        {!interimText && heardText && (
+        {!finalRecognizedText && !interimText && heardText && (
           <p className="text-sm font-semibold opacity-80">
             {T('You said:', 'आपने कहा:', 'Aapne kaha:')} “{heardText}”
           </p>
@@ -537,7 +665,22 @@ export const BotStageHome: React.FC<Props> = ({
         <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
-            onClick={() => speakBubble(lastSpokenRef.current || current.bubble, 'speaking')}
+            onClick={() => {
+              if (recording) {
+                abortActiveRecognition();
+              }
+              const toRepeat = lastSpokenRef.current || current.bubble;
+              speakBubble(toRepeat, 'speaking');
+              if (!state.proactive.consent.voice) {
+                setVoiceNote(
+                  T(
+                    'Voice read-aloud is turned off in Settings.',
+                    'सेटिंग्स में बोलकर पढ़ना बंद है।',
+                    'Voice read-aloud Settings mein off hai.'
+                  )
+                );
+              }
+            }}
             className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
           >
             🔁 {T('Repeat', 'दोहराएँ', 'Repeat')}
@@ -545,14 +688,10 @@ export const BotStageHome: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => {
-              try {
-                recognitionRef.current?.abort();
-              } catch {
-                // ignore
-              }
+              abortActiveRecognition();
               stopSpeaking();
-              setRecording(false);
               setBotState('idle');
+              setConvPhase('IDLE');
               setScene({ id: 'menu' });
             }}
             className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
@@ -561,7 +700,17 @@ export const BotStageHome: React.FC<Props> = ({
           </button>
           <button
             type="button"
-            onClick={onTogglePause}
+            onClick={() => {
+              if (!state.proactive.paused) {
+                abortActiveRecognition();
+                stopSpeaking();
+                setBotState('idle');
+                setConvPhase('PAUSED');
+              } else {
+                setConvPhase('IDLE');
+              }
+              onTogglePause();
+            }}
             className="min-h-[50px] rounded-full border-2 border-[var(--soft)] bg-[var(--card)] font-bold text-sm cursor-pointer"
           >
             {state.proactive.paused

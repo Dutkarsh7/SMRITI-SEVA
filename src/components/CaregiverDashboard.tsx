@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Clock,
@@ -109,6 +109,10 @@ export const CaregiverDashboard: React.FC<Props> = ({
 
   // Facts draft
   const [factsDraft, setFactsDraft] = useState<PersonalFacts>(state.personalFacts);
+
+  useEffect(() => {
+    setFactsDraft(state.personalFacts);
+  }, [state.personalFacts]);
 
   // Add Contact form
   const [newCName, setNewCName] = useState('');

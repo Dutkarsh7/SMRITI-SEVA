@@ -528,6 +528,17 @@ export function evaluateSmritiInput(
         ? say(matchedId, T(`Your next recorded appointment: ${v}.`, `आपकी अगली अपॉइंटमेंट: ${v}।`, `Aapki agli appointment: ${v}.`), { pose: 'reminder', actions: ['call', 'notNow'] })
         : unknown(matchedId);
     }
+    case 'pain':
+    case 'unwell':
+      return say(
+        matchedId,
+        T(
+          'I’m sorry you are not feeling well. I cannot give medical advice, so let us reach out to your family or doctor right away.',
+          'मुझे खेद है कि आपकी तबीयत ठीक नहीं है। मैं चिकित्सीय सलाह नहीं दे सकती, चलिए अभी परिवार या डॉक्टर से बात करते हैं।',
+          'Sorry ki aapki tabiyat theek nahi hai. Chaliye abhi family ya doctor ko call karte hain.'
+        ),
+        { pose: 'reassure', actions: ['call', 'help', 'notNow'] }
+      );
     case 'thirsty': {
       const v = get('water');
       return say(

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { SlidersHorizontal, RotateCcw, Sparkles, UserCheck, MessageSquarePlus } from 'lucide-react';
 import { AppState, Language, PersonalFacts, ProactiveSettings } from '../types';
 import { FACT_DEFINITIONS, PROACTIVE_TRIGGER_DEFS } from '../data/demoData';
@@ -128,6 +128,14 @@ export const SettingsView: React.FC<{
   const [factsDraft, setFactsDraft] = useState<PersonalFacts>(state.personalFacts);
   const [savedNotice, setSavedNotice] = useState('');
   const [proDraft, setProDraft] = useState<ProactiveSettings>(state.proactive);
+
+  useEffect(() => {
+    setFactsDraft(state.personalFacts);
+  }, [state.personalFacts]);
+
+  useEffect(() => {
+    setProDraft(state.proactive);
+  }, [state.proactive]);
 
   const appUrl =
     typeof window !== 'undefined'
